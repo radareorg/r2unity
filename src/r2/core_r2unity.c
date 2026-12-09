@@ -594,6 +594,7 @@ static void emit_class_json(PJ *pj,
 	size_t interface_count,
 	const ut64 *method_ptrs,
 	bool has_ptrs,
+	const char *image,
 	size_t type_index) {
 	const Il2CppTypeDefinition *td = &types[type_index];
 	char *name = r2unity_type_fullname (meta, td, type_index, R2U_NAME_FALLBACK_TYPE);
@@ -605,6 +606,7 @@ static void emit_class_json(PJ *pj,
 	pj_string_or_null (pj, "name", name);
 	pj_string_or_null (pj, "namespace", ns);
 	pj_string_or_null (pj, "short_name", short_name);
+	pj_string_or_null (pj, "image", image);
 	pj_string_or_null (pj, "base", base);
 	pj_ki (pj, "base_type_index", td->parentIndex);
 	pj_hex (pj, "flags", td->flags, 8);
@@ -789,9 +791,18 @@ static int cmd_classes(RCore *core, char mode) {
 		pj_kn (pj, "methods", (ut64)method_count);
 		pj_kn (pj, "fields", (ut64)field_count);
 		pj_ka (pj, "classes");
+		size_t image_count = 0;
+		Il2CppImageDefinition *images = r2unity_get_images (meta, &image_count);
+		int *type2img = r2unity_build_type_image_map (images, image_count, type_count);
 		for (size_t i = 0; i < type_count; i++) {
-			emit_class_json (pj, meta, types, type_count, methods, method_count, fields, field_count, interfaces, interface_count, method_ptrs, has_ptrs, i);
+			// the assembly of each class, e.g. Assembly-CSharp.dll
+			const int ii = type2img? type2img[i]: -1;
+			char *image = ii >= 0? r2unity_get_string (meta, images[ii].nameIndex): NULL;
+			emit_class_json (pj, meta, types, type_count, methods, method_count, fields, field_count, interfaces, interface_count, method_ptrs, has_ptrs, image, i);
+			free (image);
 		}
+		R_FREE (type2img);
+		R_FREE (images);
 		pj_end (pj);
 		pj_end (pj);
 		r_cons_println (core->cons, pj_string (pj));
