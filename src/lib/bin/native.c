@@ -645,10 +645,14 @@ static void take_heuristic_result(R2UnityNativeResult *result, ut64 *method_ptrs
 typedef struct {
 	RBinFile *bf;
 	RVecRBinSection *sections;
+	RVecRBinReloc *relocs; // sorted by vaddr, NULL when there are none
+	ut64 baddr;
+	int ptr_size;
 	ut64 cache_paddr;
 	ut64 cache_size;
 	ut8 cache[R2U_RBIN_CACHE_SIZE];
 	ut8 scratch[8];
+	ut8 patched[8];
 } R2UnityRBinView;
 
 static bool rbin_section_contains(const RBinSection *s, ut64 va) {
@@ -678,6 +682,55 @@ static bool rbin_va_to_paddr(R2UnityRBinView *rv, ut64 va, ut64 *paddr) {
 	return false;
 }
 
+// the value the loader writes at a relocated site, false for imports
+static bool rbin_reloc_value(R2UnityRBinView *rv, const RBinReloc *r, const ut8 *site, ut64 *value) {
+	if (r->import || r->is_ifunc) {
+		return false;
+	}
+	st64 addend = r->addend;
+	if (!r->additive) {
+		// REL style: the addend is the word already stored at the site
+		addend = rv->ptr_size == 8? (st64)r_read_le64 (site): (st64)(st32)r_read_le32 (site);
+	}
+	*value = (r->symbol? r->symbol->vaddr: rv->baddr) + addend;
+	return true;
+}
+
+// PIE binaries keep most data pointers as zero words plus a relocation;
+// RBin applies them to io, never to bf->buf, so overlay them on every read
+static const ut8 *rbin_apply_relocs(R2UnityRBinView *rv, ut64 va, const ut8 *p) {
+	if (!rv->relocs || !p) {
+		return p;
+	}
+	const ut64 span = sizeof (rv->patched);
+	RBinReloc *r = r_bin_reloc_at (rv->relocs, va, (int)span);
+	if (!r) {
+		return p;
+	}
+	RBinReloc *end = R_VEC_END_ITER (rv->relocs);
+	bool copied = false;
+	for (; r < end && r->vaddr < va + span; r++) {
+		if (r->vaddr + rv->ptr_size > va + span) {
+			continue;
+		}
+		const ut64 off = r->vaddr - va;
+		ut64 value = 0;
+		if (!rbin_reloc_value (rv, r, p + off, &value)) {
+			continue;
+		}
+		if (!copied) {
+			memcpy (rv->patched, p, span);
+			copied = true;
+		}
+		if (rv->ptr_size == 8) {
+			r_write_le64 (rv->patched + off, value);
+		} else {
+			r_write_le32 (rv->patched + off, (ut32)value);
+		}
+	}
+	return copied? rv->patched: p;
+}
+
 static const ut8 *rbin_ptr_at(void *user, ut64 va) {
 	R2UnityRBinView *rv = (R2UnityRBinView *)user;
 	ut64 paddr = 0;
@@ -691,7 +744,7 @@ static const ut8 *rbin_ptr_at(void *user, ut64 va) {
 	if (rv->cache_size && paddr >= rv->cache_paddr) {
 		ut64 delta = paddr - rv->cache_paddr;
 		if (delta <= rv->cache_size && sizeof (rv->scratch) <= rv->cache_size - delta) {
-			return rv->cache + delta;
+			return rbin_apply_relocs (rv, va, rv->cache + delta);
 		}
 	}
 	ut64 bsz = r_buf_size (rv->bf->buf);
@@ -702,14 +755,14 @@ static const ut8 *rbin_ptr_at(void *user, ut64 va) {
 			rv->cache_paddr = base;
 			rv->cache_size = len;
 			if (end <= base + len) {
-				return rv->cache + (paddr - base);
+				return rbin_apply_relocs (rv, va, rv->cache + (paddr - base));
 			}
 		}
 	}
 	if (r_buf_read_at (rv->bf->buf, paddr, rv->scratch, sizeof (rv->scratch)) != (st64)sizeof (rv->scratch)) {
 		return NULL;
 	}
-	return rv->scratch;
+	return rbin_apply_relocs (rv, va, rv->scratch);
 }
 
 static int rbin_ptr_size(RBin *bin) {
@@ -815,17 +868,20 @@ static bool rbin_native_init(R2UnityRBinNative *rn, RBin *bin, RBinFile *bf) {
 	if (!bin || !bf || !bf->buf) {
 		return false;
 	}
-	(void)r_bin_patch_relocs (bf);
+	RVecRBinReloc *relocs = r_bin_patch_relocs (bf);
 	RVecRBinSection *sections = r_bin_file_get_sections_vec (bf);
 	ut64 text_lo = 0;
 	ut64 text_hi = 0;
 	rbin_text_range (sections, &text_lo, &text_hi);
 	rn->rv.bf = bf;
 	rn->rv.sections = sections;
+	rn->rv.relocs = (relocs && !RVecRBinReloc_empty (relocs))? relocs: NULL;
 	rn->view.user = &rn->rv;
 	rn->view.ptr_at = rbin_ptr_at;
 	rn->view.ptr_size = rbin_ptr_size (bin);
 	rn->view.base_vaddr = rbin_base_vaddr (bf, sections);
+	rn->rv.ptr_size = rn->view.ptr_size;
+	rn->rv.baddr = r_bin_file_get_baddr (bf);
 	rn->view.text_lo = text_lo;
 	rn->view.text_hi = text_hi;
 	rn->sections = rbin_sections (sections, &rn->section_count);
@@ -912,7 +968,8 @@ static bool section_can_scan_codegen(const R2UnityNativeSection *s, ut64 min_siz
 	if (!s->name) {
 		return s->perm & R_PERM_W;
 	}
-	return !strncmp (s->name, ".data.rel.ro", 12) || !strcmp (s->name, ".rdata") || !strncmp (s->name, "__DATA", 6);
+	// codeGenModules lands in .data.rel.ro or .data, .rdata on PE, __DATA* on Mach-O
+	return r_str_startswith (s->name, ".data") || !strcmp (s->name, ".rdata") || r_str_startswith (s->name, "__DATA");
 }
 
 static bool sections_contain_data(const R2UnityNativeSection *sections, size_t section_count, ut64 va, ut64 size) {
@@ -1010,7 +1067,8 @@ static bool scan_sections(R2UnityMetadata *meta, R2UnityNativeView *view, const 
 					continue;
 				}
 				ut64 table_va = data_va_from_raw (view, raw_table);
-				if (!table_va) {
+				// pointer tables are always pointer aligned
+				if (!table_va || table_va % view->ptr_size) {
 					continue;
 				}
 				ut32 sample = R_MIN ((ut32)128, cnt);
@@ -1243,8 +1301,9 @@ R_API bool r2unity_find_method_pointers(R2UnityMetadata *meta, const char *path,
 				ok = r2unity_find_method_pointers_rbin (meta, bin, r_bin_cur (bin), options, result);
 			}
 		}
-		r_io_free (io);
+		// the bin files close their fds through io, free it last
 		r_bin_free (bin);
+		r_io_free (io);
 	}
 	if (ok) {
 		return true;
@@ -1267,8 +1326,9 @@ R_API bool r2unity_enrich_reverse_pinvokes_native(R2UnityMetadata *meta, const c
 				ok = enrich_reverse_pinvokes_native_rbin (meta, bin, r_bin_cur (bin), options, items, count);
 			}
 		}
-		r_io_free (io);
+		// the bin files close their fds through io, free it last
 		r_bin_free (bin);
+		r_io_free (io);
 	}
 	return ok;
 }
