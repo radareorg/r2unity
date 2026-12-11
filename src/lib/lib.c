@@ -358,6 +358,23 @@ static size_t header_size_for(int32_t version) {
 	return R2U_HDR_V29;
 }
 
+// the whole file in memory: the parser reads strings a byte at a time, and a
+// file buffer turns each byte into a seek and a read, which several r2
+// sessions on the same metadata turn into kernel contention
+R_API RBuffer *r2unity_buf_load(const char *path) {
+	R_RETURN_VAL_IF_FAIL (path, NULL);
+	size_t size = 0;
+	ut8 *bytes = (ut8 *)r_file_slurp (path, &size);
+	if (!bytes) {
+		return NULL;
+	}
+	RBuffer *buf = r_buf_new_with_pointers (bytes, size, true);
+	if (!buf) {
+		free (bytes);
+	}
+	return buf;
+}
+
 R_API R2UnityMetadata *r2unity_parse_metadata(RBuffer *buf) {
 	R_RETURN_VAL_IF_FAIL (buf, NULL);
 	ut8 preamble[8];

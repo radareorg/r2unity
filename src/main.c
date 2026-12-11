@@ -1091,7 +1091,7 @@ int main(int argc, char *argv[]) {
 		metadata_path = argv[go.ind + 1];
 	}
 
-	RBuffer *buf = r_buf_new_file (metadata_path, O_RDONLY, 0);
+	RBuffer *buf = r2unity_buf_load (metadata_path);
 	if (!buf) {
 		perror ("Error opening file");
 		free_symbol_overrides (&symbol_overrides);

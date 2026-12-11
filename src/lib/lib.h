@@ -259,6 +259,7 @@ typedef struct {
 	int ptr_size;
 } R2UnityNativeResult;
 
+R_API RBuffer *r2unity_buf_load(const char *path);
 R_API R2UnityMetadata *r2unity_parse_metadata(RBuffer *buf);
 R_API void r2unity_free_metadata(R2UnityMetadata *meta);
 /* Caller owns the returned string and must free() it. NULL on missing/empty. */

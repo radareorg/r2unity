@@ -320,7 +320,7 @@ static R2UnityMetadata *open_metadata(RCore *core, RBuffer **out_buf) {
 		R_LOG_ERROR ("r2unity.metadata is not set. Run r2unity-D or set it manually");
 		return NULL;
 	}
-	RBuffer *buf = r_buf_new_file (path, O_RDONLY, 0);
+	RBuffer *buf = r2unity_buf_load (path);
 	if (!buf) {
 		R_LOG_ERROR ("cannot open metadata file: %s", path);
 		return NULL;
