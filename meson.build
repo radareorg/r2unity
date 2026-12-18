@@ -119,6 +119,9 @@ if build_plugins
   # branch); only wire the test when the file exists
   fs = import('fs')
   python = find_program('python3', required: false)
+  if python.found()
+    test('r2unity-rebase', python, args: [files('test/test_rebase.py'), core_plugin])
+  endif
   if python.found() and fs.exists('test' / 'test_import.py')
     test('r2unity-class-import', python,
       args: [files('test/test_import.py'), core_plugin],

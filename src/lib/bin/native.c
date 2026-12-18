@@ -868,7 +868,8 @@ static bool rbin_native_init(R2UnityRBinNative *rn, RBin *bin, RBinFile *bf) {
 	if (!bin || !bf || !bf->buf) {
 		return false;
 	}
-	RVecRBinReloc *relocs = r_bin_patch_relocs (bf);
+	// We overlay relocations locally. Patching IO can select a new .got.r2 fd.
+	RVecRBinReloc *relocs = bf->bo? bf->bo->relocs: NULL;
 	RVecRBinSection *sections = r_bin_file_get_sections_vec (bf);
 	ut64 text_lo = 0;
 	ut64 text_hi = 0;

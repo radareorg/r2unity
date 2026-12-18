@@ -47,7 +47,10 @@ all: $(EXEC)
 r2 plugin: $(PLUGINS)
 
 test: $(EXEC) $(PLUGINS)
+	python3 test/test_rebase.py
+ifneq ($(wildcard test/test_import.py),)
 	python3 test/test_import.py
+endif
 
 install-plugin: $(PLUGINS)
 	@[ -n "$(R2_USER_PLUGINS)" ] || (echo "r2 not found; cannot resolve R2_USER_PLUGINS"; exit 1)

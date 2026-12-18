@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Check imports on an AArch64 shared library with IL2CPP pointer relocations."""
+
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+def metadata():
+    data = bytearray(264)
+    struct.pack_into("<II", data, 0, 0xFAB11BAF, 31)
+
+    def section(index, contents):
+        struct.pack_into("<II", data, 8 + index * 8, len(data), len(contents))
+        data.extend(contents)
+
+    names = b"\0Demo.dll\0Demo\0Run\0Missing\0"
+    section(2, names)
+    section(5, b"".join(struct.pack("<IiiIiiIHHHH", names.index(name), 0, -1,
+                                    0, -1, -1, token, 6, 0, 0, 0)
+                        for name, token in [(b"Run", 0x06000001), (b"Missing", 0x06000002)]))
+    section(19, struct.pack("<IIiiiiiIiiiiiiii8HII", names.index(b"Demo\0"), 0,
+                            0, -1, -1, -1, -1, 0, -1, 0, -1, -1, -1, -1, -1, -1,
+                            2, 0, 0, 0, 0, 0, 0, 0, 0, 0x02000001))
+    section(20, struct.pack("<IiiIiIiIiI", 1, 0, 0, 1, -1, 0, -1, 0x20000001, -1, 0))
+    return data
+
+
+def library():
+    data = bytearray(0x3000)
+    struct.pack_into("<16sHHIQQQIHHHHHH", data, 0, b"\x7fELF\2\1\1", 3, 183, 1,
+                     0x1020, 64, 0x2800, 0, 64, 56, 2, 64, 7, 1)
+    for i, (flags, offset, va, size) in enumerate([(5, 0, 0, 0x2000),
+                                                   (6, 0x2000, 0x4000, 0x800)]):
+        struct.pack_into("<II6Q", data, 64 + i * 56, 1, flags, offset, va, va,
+                         size, size, 0x1000)
+    strings = b"\0.shstrtab\0.text\0.data\0.dynstr\0.dynsym\0.rela.dyn\0"
+    data[0x200:0x200 + len(strings)] = strings
+    data[0x2e0:0x2e6] = b"\0puts\0"
+    struct.pack_into("<IBBHQQ", data, 0x318, 1, 0x12, 0, 0, 0, 0)
+    data[0x1020:0x1024] = bytes.fromhex("c0035fd6")
+    # One module, two methods. Only the first has native code.
+    struct.pack_into("<Q", data, 0x2000, 1)
+    struct.pack_into("<Q", data, 0x2048, 2)
+    data[0x2080:0x2089] = b"Demo.dll\0"
+    relocs = [(0x4008, 1027, 0x4020), (0x4020, 1027, 0x4040),
+              (0x4040, 1027, 0x4080), (0x4050, 1027, 0x4100),
+              (0x4100, 1027, 0x1020), (0x4180, (1 << 32) | 1025, 0)]
+    for i, reloc in enumerate(relocs):
+        struct.pack_into("<QQq", data, 0x400 + 24 * i, *reloc)
+    for i, (name, kind, flags, va, offset, size, link, entsize) in enumerate([
+        (b".shstrtab", 3, 0, 0, 0x200, len(strings), 0, 0),
+        (b".text", 1, 6, 0x1000, 0x1000, 0x100, 0, 0),
+        (b".data", 1, 3, 0x4000, 0x2000, 0x800, 0, 0),
+        (b".dynstr", 3, 2, 0x2e0, 0x2e0, 6, 0, 0),
+        (b".dynsym", 11, 2, 0x300, 0x300, 48, 4, 24),
+        (b".rela.dyn", 4, 2, 0x400, 0x400, 24 * len(relocs), 5, 24),
+    ], 1):
+        struct.pack_into("<II4QIIQQ", data, 0x2800 + 64 * i, strings.index(name),
+                         kind, flags, va, offset, size, link, 0, 8, entsize)
+    return data
+
+
+def main():
+    root = Path(__file__).resolve().parents[1]
+    ext = "dylib" if sys.platform == "darwin" else "so"
+    plugin = (Path(sys.argv[1]) if len(sys.argv) > 1 else
+              root / "src/r2" / f"core_r2unity.{ext}").resolve()
+    with tempfile.TemporaryDirectory() as directory:
+        (Path(directory) / "global-metadata.dat").write_bytes(metadata())
+        (Path(directory) / "libil2cpp.so").write_bytes(library())
+
+        def run(commands, base=0):
+            output = subprocess.check_output(
+                ["r2", "-NN", "-q", "-B", hex(base), "-c",
+                 f"'L {plugin}\n{commands}", "libil2cpp.so"],
+                cwd=directory, text=True, timeout=30)
+            return [json.loads(line) for line in output.splitlines()]
+
+        before, classes, after, bins = run("oj;r2unity-cj;oj;r2unity-L;obj")
+        assert classes["has_ptrs"] and classes["code_gen_modules"] == 0x4020
+        assert before == after, (before, after)
+        assert len(bins) == 1, bins
+
+
+if __name__ == "__main__":
+    main()
