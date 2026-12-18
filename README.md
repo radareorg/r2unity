@@ -116,6 +116,12 @@ flags. The script loads the native companion library automatically, so
 Methods without a native implementation retain address zero and do not get
 a seekable flag.
 
+To match a runtime mapping, set the library base before importing methods.
+For example, open `r2 -B 0x77c26cd000 libil2cpp.so` and run `r2unity-A`.
+In an existing session, `oob 0x77c26cd000` reopens the file at that base.
+Use `oba 0 0x77c26cd000` to inspect bin info from file offset zero with a
+different base. This leaves the IO maps in place.
+
 The analysis levels are cumulative. `r2unity-AA` adds method signatures and
 comments, native registration tables, managed strings, P/Invoke method flags
 and comments, and known reverse-P/Invoke wrappers. It maps `global-metadata.dat`

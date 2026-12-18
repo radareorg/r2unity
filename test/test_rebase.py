@@ -83,10 +83,10 @@ def main():
         (Path(directory) / "global-metadata.dat").write_bytes(metadata())
         (Path(directory) / "libil2cpp.so").write_bytes(library())
 
-        def run(commands, base=0):
+        def run(commands, base=0, binary="libil2cpp.so"):
             output = subprocess.check_output(
                 ["r2", "-NN", "-q", "-B", hex(base), "-c",
-                 f"'L {plugin}\n{commands}", "libil2cpp.so"],
+                 f"'L {plugin}\n{commands}", binary],
                 cwd=directory, text=True, timeout=30)
             return [json.loads(line) for line in output.splitlines()]
 
@@ -94,6 +94,12 @@ def main():
         assert classes["has_ptrs"] and classes["code_gen_modules"] == 0x4020
         assert before == after, (before, after)
         assert len(bins) == 1, bins
+
+        # Two bin objects can share an fd. Loading the first by name loses the second base.
+        before, after = run("oba 0 0x77c26cd000;iSj;r2unity-A;iSj",
+                            binary=(Path(directory) / "libil2cpp.so").resolve())
+        assert next(s["vaddr"] for s in before if s["name"] == ".text") == 0x77c26ce000
+        assert before == after, "r2unity-L changed the selected bin object"
 
         # Exercise RELA, then a downward slide with absolute pointers on disk.
         for original, base in [(0, 0x77c26cd000), (0x400000, 0x10000)]:

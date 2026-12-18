@@ -335,9 +335,12 @@ static int cmd_load_library(RCore *core) {
 		R_LOG_ERROR ("r2unity.library is not set. Run r2unity-D or set it manually");
 		return 1;
 	}
-	RBinFile *bf = r_bin_file_find_by_name (core->bin, path);
+	// Multiple bin objects can share the same filename and fd after oba.
+	RBinFile *current = r_bin_cur (core->bin);
+	RBinFile *bf = current && current->file && !strcmp (current->file, path)
+		? current: r_bin_file_find_by_name (core->bin, path);
 	if (bf) {
-		if (!r_core_bin_set_by_fd (core, bf->fd) || !r_io_use_fd (core->io, bf->fd)) {
+		if ((bf != current && !r_core_bin_set_by_fd (core, bf->fd)) || !r_io_use_fd (core->io, bf->fd)) {
 			return 1;
 		}
 	} else if (!current_binary_matches_path (core, path)) {
