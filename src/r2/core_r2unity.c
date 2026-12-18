@@ -240,7 +240,8 @@ static void native_flag(RCore *core, bool print, const char *name, ut64 addr, ut
 	}
 }
 
-static void apply_native_tables(RCore *core, const R2UnityNativeResult *result, bool print) {
+static void apply_native_tables(RCore *core, const char *path, const R2UnityNativeResult *result, bool print) {
+	RBinFile *bf = current_binary_matches_path (core, path)? r_bin_cur (core->bin): NULL;
 	int ptr_size = result->ptr_size == 4? 4: 8;
 	for (R2UnityNativeTableId i = 0; i < R2U_NATIVE_TABLE_COUNT; i++) {
 		const R2UnityNativeTable *table = &result->tables[i];
@@ -253,18 +254,16 @@ static void apply_native_tables(RCore *core, const R2UnityNativeResult *result, 
 		snprintf (flag, sizeof (flag), "r2unity.table.%s", name);
 		native_flag (core, print, flag, table->va, size);
 		ut64 count = R_MIN (table->count, (ut64)R2UNITY_NATIVE_TARGET_LIMIT);
-		if (i >= R2U_NATIVE_TABLE_INTEROP_DATA || !count) {
+		if (!bf || !bf->bo || i >= R2U_NATIVE_TABLE_INTEROP_DATA || !count) {
 			continue;
 		}
-		int len = (int)(count * ptr_size);
-		ut8 *buf = malloc (len);
-		if (!buf || !r_io_read_at (core->io, table->va, buf, len)) {
-			free (buf);
+		ut64 file_va = table->va - (ut64)bf->bo->baddr_shift;
+		ut64 *targets = r2unity_read_code_table_rbin (bf, file_va, count);
+		if (!targets) {
 			continue;
 		}
 		for (ut64 j = 0; j < count; j++) {
-			const ut8 *p = buf + j * ptr_size;
-			ut64 addr = (ptr_size == 8? r_read_le64 (p): (ut64)r_read_le32 (p)) & ~(ut64)1;
+			ut64 addr = native_session_va (bf, targets[j]) & ~(ut64)1;
 			if (addr <= 0x1000 || !r_io_is_valid_offset (core->io, addr, R_PERM_X)) {
 				continue;
 			}
@@ -276,7 +275,7 @@ static void apply_native_tables(RCore *core, const R2UnityNativeResult *result, 
 				r_anal_create_function (core->anal, flag, addr, R_ANAL_FCN_TYPE_FCN, NULL);
 			}
 		}
-		free (buf);
+		free (targets);
 	}
 }
 
@@ -932,7 +931,7 @@ static int cmd_symbols(RCore *core, char mode) {
 	}
 
 	if (mode != 'j') {
-		apply_native_tables (core, &native_result, mode == '*');
+		apply_native_tables (core, lib, &native_result, mode == '*');
 	}
 	ut64 applied = 0, listed = 0;
 	for (size_t j = 0; j < method_count; j++) {

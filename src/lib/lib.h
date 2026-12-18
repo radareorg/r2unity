@@ -302,6 +302,8 @@ R_API void r2unity_native_result_fini(R2UnityNativeResult *result);
 R_API bool r2unity_find_method_pointers(R2UnityMetadata *meta, const char *path, const R2UnityNativeOptions *options, R2UnityNativeResult *result);
 R_API bool r2unity_find_method_pointers_simple(R2UnityMetadata *meta, const char *path, const R2UnityNativeOptions *options, R2UnityNativeResult *result);
 R_API bool r2unity_find_method_pointers_rbin(R2UnityMetadata *meta, RBin *bin, RBinFile *bf, const R2UnityNativeOptions *options, R2UnityNativeResult *result);
+/* Table and targets use original image VAs. The caller owns the returned array. */
+R_API ut64 *r2unity_read_code_table_rbin(RBinFile *bf, ut64 table_va, ut32 count);
 
 /* Companion-file discovery.
  *

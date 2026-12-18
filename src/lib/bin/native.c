@@ -895,6 +895,19 @@ static void rbin_native_fini(R2UnityRBinNative *rn) {
 	R_FREE (rn->sections);
 }
 
+R_API ut64 *r2unity_read_code_table_rbin(RBinFile *bf, ut64 table_va, ut32 count) {
+	R2UnityRBinNative rn;
+	if (!bf || !table_count_ok (count) || !rbin_native_init (&rn, bf->rbin, bf)) {
+		return NULL;
+	}
+	ut64 *targets = R_NEWS0 (ut64, count);
+	if (targets) {
+		copy_global_method_table (&rn.view, count, table_va, count, targets, NULL);
+	}
+	rbin_native_fini (&rn);
+	return targets;
+}
+
 static bool bin_name_matches(RBinName *name, const char *const *aliases) {
 	return name && (symbol_matches_any (name->name, aliases)
 		|| symbol_matches_any (name->oname, aliases)

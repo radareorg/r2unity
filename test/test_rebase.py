@@ -43,11 +43,12 @@ def library(image_base=0):
     data[0x2e0:0x2e6] = b"\0puts\0"
     struct.pack_into("<IBBHQQ", data, 0x318, 1, 0x12, 0, 0, 0, 0)
     data[0x1020:0x1024] = bytes.fromhex("c0035fd6")
-    # One module, two methods. Only the first has native code.
+    # One reverse wrapper and one module. Only the first method has native code.
     struct.pack_into("<Q", data, 0x2000, 1)
+    struct.pack_into("<Q", data, 0x2010, 1)
     struct.pack_into("<Q", data, 0x2048, 2)
     data[0x2080:0x2089] = b"Demo.dll\0"
-    pointers = [(0x4008, 0x4020), (0x4020, 0x4040), (0x4040, 0x4080),
+    pointers = [(0x4008, 0x4100), (0x4018, 0x4020), (0x4020, 0x4040), (0x4040, 0x4080),
                 (0x4050, 0x4100), (0x4100, 0x1020)]
     relocs = []
     for site, target in pointers:
@@ -97,10 +98,10 @@ def main():
         # Exercise RELA, then a downward slide with absolute pointers on disk.
         for original, base in [(0, 0x77c26cd000), (0x400000, 0x10000)]:
             (Path(directory) / "libil2cpp.so").write_bytes(library(original))
-            classes, symbols, bins, code, comments = run(
+            classes, symbols, bins, code, comments, flags = run(
                 f"r2unity-cj;e r2unity.code_registration={base + 0x4000:#x};"
                 f"e r2unity.metadata_registration={original + 0x4080:#x};"
-                "r2unity-sj;r2unity-AA;obj;pdj 1 @ sym.unity.Demo.Run_0;CCj", base)
+                "r2unity-sj;r2unity-AA;obj;pdj 1 @ sym.unity.Demo.Run_0;CCj;fj", base)
             assert classes["has_ptrs"] and classes["native_source"] == "heuristic"
             assert classes["code_gen_modules"] == base + 0x4020
             assert classes["code_registration"] == 0
@@ -114,6 +115,9 @@ def main():
             assert code[0]["addr"] == base + 0x1020 and code[0]["bytes"] == "c0035fd6"
             assert any(c["offset"] == base + 0x1020 and "Demo.Run" in c["name"]
                        for c in comments)
+            addresses = {flag["name"]: flag["addr"] for flag in flags}
+            assert addresses["r2unity.table.reversePInvokeWrappers"] == base + 0x4100
+            assert addresses["sym.r2unity.reversePInvokeWrappers.0"] == base + 0x1020
 
 
 if __name__ == "__main__":
