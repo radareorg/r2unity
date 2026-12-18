@@ -139,7 +139,19 @@ static bool current_binary_matches_path(RCore *core, const char *path) {
 	return !strcmp (r_file_basename (cur), r_file_basename (path));
 }
 
-static void native_options_from_core(RCore *core, R2UnityNativeOptions *opts) {
+static ut64 native_file_va(RBinFile *bf, ut64 addr) {
+	// Flags and cached overrides are session VAs. Also accept original file VAs.
+	if (addr && bf->bo->baddr_shift && r_bin_get_section_at (bf->bo, addr, true)) {
+		return addr - (ut64)bf->bo->baddr_shift;
+	}
+	return addr;
+}
+
+static ut64 native_session_va(RBinFile *bf, ut64 addr) {
+	return addr && addr != UT64_MAX? r_bin_file_get_vaddr (bf, 0, addr): 0;
+}
+
+static RBinFile *native_options_from_core(RCore *core, const char *path, R2UnityNativeOptions *opts) {
 	memset (opts, 0, sizeof (*opts));
 	opts->force_heuristic = r_config_get_b (core->config, "r2unity.force_heuristic");
 	opts->code_registration_va = r_config_get_i (core->config, "r2unity.code_registration");
@@ -149,6 +161,32 @@ static void native_options_from_core(RCore *core, R2UnityNativeOptions *opts) {
 	}
 	if (!opts->metadata_registration_va) {
 		opts->metadata_registration_va = flag_addr_native_alias (core, r2unity_native_metadata_registration_names ());
+	}
+	RBinFile *bf = r_bin_cur (core->bin);
+	if (!bf || !bf->bo || !current_binary_matches_path (core, path)) {
+		return NULL;
+	}
+	opts->code_registration_va = native_file_va (bf, opts->code_registration_va);
+	opts->metadata_registration_va = native_file_va (bf, opts->metadata_registration_va);
+	return bf;
+}
+
+static void rebase_native_result(RBinFile *bf, R2UnityMetadata *meta, R2UnityNativeResult *result) {
+	if (!bf || !bf->bo->baddr_shift) {
+		return;
+	}
+	result->code_registration_va = native_session_va (bf, result->code_registration_va);
+	result->metadata_registration_va = native_session_va (bf, result->metadata_registration_va);
+	result->method_pointers_va = native_session_va (bf, result->method_pointers_va);
+	result->code_gen_modules_va = native_session_va (bf, result->code_gen_modules_va);
+	for (size_t i = 0; i < R2U_NATIVE_TABLE_COUNT; i++) {
+		result->tables[i].va = native_session_va (bf, result->tables[i].va);
+	}
+	if (result->method_ptrs) {
+		size_t count = r2unity_metadata_section_count (meta, R2U_SEC_METHODS);
+		for (size_t i = 0; i < count; i++) {
+			result->method_ptrs[i] = native_session_va (bf, result->method_ptrs[i]);
+		}
 	}
 }
 
@@ -451,22 +489,26 @@ static int cmd_info(RCore *core, bool as_json) {
 
 static bool find_method_pointers(RCore *core, R2UnityMetadata *meta, const char *path, R2UnityNativeResult *result) {
 	R2UnityNativeOptions opts = { 0 };
-	native_options_from_core (core, &opts);
-	bool ok = false;
-	if (core && core->bin && r_bin_cur (core->bin) && current_binary_matches_path (core, path)) {
-		ok = r2unity_find_method_pointers_rbin (meta, core->bin, r_bin_cur (core->bin), &opts, result);
-	}
+	RBinFile *bf = native_options_from_core (core, path, &opts);
+	bool ok = bf && r2unity_find_method_pointers_rbin (meta, core->bin, bf, &opts, result);
 	if (!ok && path && *path) {
 		ok = r2unity_find_method_pointers_simple (meta, path, &opts, result);
 	}
+	rebase_native_result (bf, meta, result);
 	native_result_to_config (core, result);
 	return ok;
 }
 
 static bool enrich_reverse_pinvokes_native(RCore *core, R2UnityMetadata *meta, const char *path, R2UnityInterop **items, size_t *count) {
 	R2UnityNativeOptions opts = { 0 };
-	native_options_from_core (core, &opts);
-	return path && *path && r2unity_enrich_reverse_pinvokes_native (meta, path, &opts, items, count);
+	RBinFile *bf = native_options_from_core (core, path, &opts);
+	bool ok = path && *path && r2unity_enrich_reverse_pinvokes_native (meta, path, &opts, items, count);
+	if (ok && bf && bf->bo->baddr_shift) {
+		for (size_t i = 0; i < *count; i++) {
+			(*items)[i].wrapper_va = native_session_va (bf, (*items)[i].wrapper_va);
+		}
+	}
+	return ok;
 }
 
 static char *type_name_from_index(R2UnityMetadata *meta, const Il2CppTypeDefinition *types, size_t type_count, int32_t type_index, bool fallback) {

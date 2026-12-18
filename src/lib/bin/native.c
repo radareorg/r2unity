@@ -646,7 +646,7 @@ typedef struct {
 	RBinFile *bf;
 	RVecRBinSection *sections;
 	RVecRBinReloc *relocs; // sorted by vaddr, NULL when there are none
-	ut64 baddr;
+	ut64 file_base;
 	int ptr_size;
 	ut64 cache_paddr;
 	ut64 cache_size;
@@ -692,7 +692,7 @@ static bool rbin_reloc_value(R2UnityRBinView *rv, const RBinReloc *r, const ut8 
 		// REL style: the addend is the word already stored at the site
 		addend = rv->ptr_size == 8? (st64)r_read_le64 (site): (st64)(st32)r_read_le32 (site);
 	}
-	*value = (r->symbol? r->symbol->vaddr: rv->baddr) + addend;
+	*value = (r->symbol? r->symbol->vaddr: rv->file_base) + addend;
 	return true;
 }
 
@@ -770,8 +770,7 @@ static int rbin_ptr_size(RBin *bin) {
 	return (info && info->bits == 32)? 4: 8;
 }
 
-static ut64 rbin_base_vaddr(RBinFile *bf, RVecRBinSection *sections) {
-	ut64 base = bf? r_bin_file_get_baddr (bf): 0;
+static ut64 rbin_base_vaddr(ut64 base, RVecRBinSection *sections) {
 	if (base) {
 		return base;
 	}
@@ -865,11 +864,11 @@ typedef struct {
 
 static bool rbin_native_init(R2UnityRBinNative *rn, RBin *bin, RBinFile *bf) {
 	memset (rn, 0, sizeof (*rn));
-	if (!bin || !bf || !bf->buf) {
+	if (!bin || !bf || !bf->bo || !bf->buf) {
 		return false;
 	}
 	// We overlay relocations locally. Patching IO can select a new .got.r2 fd.
-	RVecRBinReloc *relocs = bf->bo? bf->bo->relocs: NULL;
+	RVecRBinReloc *relocs = bf->bo->relocs;
 	RVecRBinSection *sections = r_bin_file_get_sections_vec (bf);
 	ut64 text_lo = 0;
 	ut64 text_hi = 0;
@@ -880,9 +879,10 @@ static bool rbin_native_init(R2UnityRBinNative *rn, RBin *bin, RBinFile *bf) {
 	rn->view.user = &rn->rv;
 	rn->view.ptr_at = rbin_ptr_at;
 	rn->view.ptr_size = rbin_ptr_size (bin);
-	rn->view.base_vaddr = rbin_base_vaddr (bf, sections);
+	// Section VAs, relocation sites and symbols all use the original image base.
+	rn->rv.file_base = bf->bo->baddr - (ut64)bf->bo->baddr_shift;
+	rn->view.base_vaddr = rbin_base_vaddr (rn->rv.file_base, sections);
 	rn->rv.ptr_size = rn->view.ptr_size;
-	rn->rv.baddr = r_bin_file_get_baddr (bf);
 	rn->view.text_lo = text_lo;
 	rn->view.text_hi = text_hi;
 	rn->sections = rbin_sections (sections, &rn->section_count);
@@ -911,9 +911,8 @@ static ut64 rbin_find_symbol(RBinFile *bf, const char *const *aliases) {
 		if (!bin_name_matches (sym->name, aliases)) {
 			continue;
 		}
-		ut64 va = sym->vaddr? sym->vaddr: r_bin_file_get_vaddr (bf, sym->paddr, sym->vaddr);
-		if (va) {
-			return va;
+		if (sym->vaddr && sym->vaddr != UT64_MAX) {
+			return sym->vaddr;
 		}
 	}
 	return 0;

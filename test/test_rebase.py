@@ -29,12 +29,13 @@ def metadata():
     return data
 
 
-def library():
+def library(image_base=0):
     data = bytearray(0x3000)
     struct.pack_into("<16sHHIQQQIHHHHHH", data, 0, b"\x7fELF\2\1\1", 3, 183, 1,
-                     0x1020, 64, 0x2800, 0, 64, 56, 2, 64, 7, 1)
+                     image_base + 0x1020, 64, 0x2800, 0, 64, 56, 2, 64, 7, 1)
     for i, (flags, offset, va, size) in enumerate([(5, 0, 0, 0x2000),
                                                    (6, 0x2000, 0x4000, 0x800)]):
+        va += image_base
         struct.pack_into("<II6Q", data, 64 + i * 56, 1, flags, offset, va, va,
                          size, size, 0x1000)
     strings = b"\0.shstrtab\0.text\0.data\0.dynstr\0.dynsym\0.rela.dyn\0"
@@ -46,9 +47,15 @@ def library():
     struct.pack_into("<Q", data, 0x2000, 1)
     struct.pack_into("<Q", data, 0x2048, 2)
     data[0x2080:0x2089] = b"Demo.dll\0"
-    relocs = [(0x4008, 1027, 0x4020), (0x4020, 1027, 0x4040),
-              (0x4040, 1027, 0x4080), (0x4050, 1027, 0x4100),
-              (0x4100, 1027, 0x1020), (0x4180, (1 << 32) | 1025, 0)]
+    pointers = [(0x4008, 0x4020), (0x4020, 0x4040), (0x4040, 0x4080),
+                (0x4050, 0x4100), (0x4100, 0x1020)]
+    relocs = []
+    for site, target in pointers:
+        if image_base:
+            struct.pack_into("<Q", data, site - 0x2000, image_base + target)
+        else:
+            relocs.append((site, 1027, target))  # R_AARCH64_RELATIVE
+    relocs.append((image_base + 0x4180, (1 << 32) | 1025, 0))
     for i, reloc in enumerate(relocs):
         struct.pack_into("<QQq", data, 0x400 + 24 * i, *reloc)
     for i, (name, kind, flags, va, offset, size, link, entsize) in enumerate([
@@ -59,6 +66,8 @@ def library():
         (b".dynsym", 11, 2, 0x300, 0x300, 48, 4, 24),
         (b".rela.dyn", 4, 2, 0x400, 0x400, 24 * len(relocs), 5, 24),
     ], 1):
+        if flags:
+            va += image_base
         struct.pack_into("<II4QIIQQ", data, 0x2800 + 64 * i, strings.index(name),
                          kind, flags, va, offset, size, link, 0, 8, entsize)
     return data
@@ -84,6 +93,27 @@ def main():
         assert classes["has_ptrs"] and classes["code_gen_modules"] == 0x4020
         assert before == after, (before, after)
         assert len(bins) == 1, bins
+
+        # Exercise RELA, then a downward slide with absolute pointers on disk.
+        for original, base in [(0, 0x77c26cd000), (0x400000, 0x10000)]:
+            (Path(directory) / "libil2cpp.so").write_bytes(library(original))
+            classes, symbols, bins, code, comments = run(
+                f"r2unity-cj;e r2unity.code_registration={base + 0x4000:#x};"
+                f"e r2unity.metadata_registration={original + 0x4080:#x};"
+                "r2unity-sj;r2unity-AA;obj;pdj 1 @ sym.unity.Demo.Run_0;CCj", base)
+            assert classes["has_ptrs"] and classes["native_source"] == "heuristic"
+            assert classes["code_gen_modules"] == base + 0x4020
+            assert classes["code_registration"] == 0
+            assert symbols["native_source"] == "override"
+            assert symbols["code_registration"] == base + 0x4000
+            assert symbols["metadata_registration"] == base + 0x4080
+            assert symbols["method_pointers"] == base + 0x4020
+            for listing in (classes["classes"][0], symbols):
+                assert [m["addr"] for m in listing["methods"]] == [base + 0x1020, 0]
+            assert len(bins) == 1 and bins[0]["addr"] == base
+            assert code[0]["addr"] == base + 0x1020 and code[0]["bytes"] == "c0035fd6"
+            assert any(c["offset"] == base + 0x1020 and "Demo.Run" in c["name"]
+                       for c in comments)
 
 
 if __name__ == "__main__":
