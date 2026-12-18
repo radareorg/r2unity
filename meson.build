@@ -17,6 +17,11 @@ add_project_arguments(
   language: 'c',
 )
 
+if host_machine.system() == 'darwin'
+  # radare2 headers use memmem, hidden by _POSIX_C_SOURCE on macOS.
+  add_project_arguments('-D_DARWIN_C_SOURCE', language: 'c')
+endif
+
 r2 = find_program('r2', required: true)
 r2_cflags = run_command(r2, '-H', 'R2_CFLAGS', check: true).stdout().strip().split()
 r2_ldflags = run_command(r2, '-H', 'R2_LDFLAGS', check: true).stdout().strip().split()

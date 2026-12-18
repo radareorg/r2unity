@@ -76,7 +76,9 @@ def library(image_base=0):
 
 def main():
     root = Path(__file__).resolve().parents[1]
-    ext = "dylib" if sys.platform == "darwin" else "so"
+    # Windows ships r2.bat as a wrapper. Pass the multiline command directly to the executable.
+    r2 = "radare2.exe" if sys.platform == "win32" else "r2"
+    ext = {"darwin": "dylib", "win32": "dll"}.get(sys.platform, "so")
     plugin = (Path(sys.argv[1]) if len(sys.argv) > 1 else
               root / "src/r2" / f"core_r2unity.{ext}").resolve()
     with tempfile.TemporaryDirectory() as directory:
@@ -85,8 +87,8 @@ def main():
 
         def run(commands, base=0, binary="libil2cpp.so"):
             output = subprocess.check_output(
-                ["r2", "-NN", "-q", "-B", hex(base), "-c",
-                 f"'L {plugin}\n{commands}", binary],
+                [r2, "-NN", "-q", "-B", hex(base), "-c",
+                 f"'L {plugin.as_posix()}\n{commands}", binary],
                 cwd=directory, text=True, timeout=30)
             return [json.loads(line) for line in output.splitlines()]
 
