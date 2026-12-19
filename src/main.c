@@ -583,24 +583,6 @@ static char *type_name_from_index(R2UnityMetadata *meta, const Il2CppTypeDefinit
 	return NULL;
 }
 
-static char *field_name_or_fallback(R2UnityMetadata *meta, const Il2CppFieldDefinition *field, size_t index) {
-	char *name = r2unity_get_string (meta, field->nameIndex);
-	if (name && *name) {
-		return name;
-	}
-	free (name);
-	return r_str_newf ("field.%zu", index);
-}
-
-static char *method_name_or_fallback(R2UnityMetadata *meta, const Il2CppMethodDefinition *method, size_t index) {
-	char *name = r2unity_get_string (meta, method->nameIndex);
-	if (name && *name) {
-		return name;
-	}
-	free (name);
-	return r_str_newf ("method.%zu", index);
-}
-
 static char *r2_ic_name(const char *prefix, const char *name, size_t index) {
 	char *out = R_STR_ISNOTEMPTY (name)? r_str_newf ("%s", name): r_str_newf ("%s_%zu", prefix, index);
 	if (out) {
@@ -642,6 +624,7 @@ static void emit_class_text(R2UnityMetadata *meta,
 	const int32_t *interfaces,
 	size_t interface_count,
 	size_t type_index) {
+	r_strf_buffer (32);
 	const Il2CppTypeDefinition *td = &types[type_index];
 	char *name = r2unity_type_fullname (meta, td, type_index, R2U_NAME_FALLBACK_TYPE);
 	char *base = type_name_from_index (meta, types, type_count, td->parentIndex, true);
@@ -665,33 +648,31 @@ static void emit_class_text(R2UnityMetadata *meta,
 	int fstart = td->fieldStart;
 	for (int k = 0; fields && k < td->field_count && fstart >= 0 && (size_t)(fstart + k) < field_count; k++) {
 		size_t fi = (size_t)(fstart + k);
-		char *fname = field_name_or_fallback (meta, &fields[fi], fi);
+		const char *fname = r2unity_string_at (meta, fields[fi].nameIndex);
 		char *ftype = type_name_from_index (meta, types, type_count, fields[fi].typeIndex, true);
 		printf ("  field  %zu %s %s token=0x%08x type_index=%d\n",
 			fi,
 			ftype? ftype: "-",
-			fname? fname: "-",
+			fname? fname: r_strf ("field.%zu", fi),
 			fields[fi].token,
 			fields[fi].typeIndex);
 		free (ftype);
-		free (fname);
 	}
 
 	int mstart = td->methodStart;
 	for (int k = 0; methods && k < td->method_count && mstart >= 0 && (size_t)(mstart + k) < method_count; k++) {
 		size_t mi = (size_t)(mstart + k);
-		char *mname = method_name_or_fallback (meta, &methods[mi], mi);
+		const char *mname = r2unity_string_at (meta, methods[mi].nameIndex);
 		char *attrs = method_attrs (methods[mi].flags);
 		printf ("  method %zu %s%s%s(%u) token=0x%08x flags=0x%04x\n",
 			mi,
 			attrs && *attrs? attrs: "",
 			attrs && *attrs? " ": "",
-			mname? mname: "-",
+			mname? mname: r_strf ("method.%zu", mi),
 			(unsigned)methods[mi].parameterCount,
 			methods[mi].token,
 			methods[mi].flags);
 		free (attrs);
-		free (mname);
 	}
 	free (base);
 	free (name);
@@ -711,10 +692,11 @@ static void emit_class_json(PJ *pj,
 	bool has_ptrs,
 	const char *image,
 	size_t type_index) {
+	r_strf_buffer (32);
 	const Il2CppTypeDefinition *td = &types[type_index];
 	char *name = r2unity_type_fullname (meta, td, type_index, R2U_NAME_FALLBACK_TYPE);
-	char *ns = r2unity_get_string (meta, td->namespaceIndex);
-	char *short_name = r2unity_get_string (meta, td->nameIndex);
+	const char *ns = r2unity_string_at (meta, td->namespaceIndex);
+	const char *short_name = r2unity_string_at (meta, td->nameIndex);
 	char *base = type_name_from_index (meta, types, type_count, td->parentIndex, true);
 	pj_o (pj);
 	pj_kn (pj, "index", (ut64)type_index);
@@ -745,17 +727,16 @@ static void emit_class_json(PJ *pj,
 	int fstart = td->fieldStart;
 	for (int k = 0; fields && k < td->field_count && fstart >= 0 && (size_t)(fstart + k) < field_count; k++) {
 		size_t fi = (size_t)(fstart + k);
-		char *fname = field_name_or_fallback (meta, &fields[fi], fi);
+		const char *fname = r2unity_string_at (meta, fields[fi].nameIndex);
 		char *ftype = type_name_from_index (meta, types, type_count, fields[fi].typeIndex, true);
 		pj_o (pj);
 		pj_kn (pj, "index", (ut64)fi);
-		pj_string_or_null (pj, "name", fname);
+		pj_ks (pj, "name", fname? fname: r_strf ("field.%zu", fi));
 		pj_ki (pj, "type_index", fields[fi].typeIndex);
 		pj_string_or_null (pj, "type", ftype);
 		pj_hex (pj, "token", fields[fi].token, 8);
 		pj_end (pj);
 		free (ftype);
-		free (fname);
 	}
 	pj_end (pj);
 
@@ -763,13 +744,13 @@ static void emit_class_json(PJ *pj,
 	int mstart = td->methodStart;
 	for (int k = 0; methods && k < td->method_count && mstart >= 0 && (size_t)(mstart + k) < method_count; k++) {
 		size_t mi = (size_t)(mstart + k);
-		char *mname = method_name_or_fallback (meta, &methods[mi], mi);
+		const char *mname = r2unity_string_at (meta, methods[mi].nameIndex);
 		char *fullname = r2unity_method_fullname (meta, &methods[mi], td, type_index, R2U_NAME_WITH_PARAMS | R2U_NAME_FALLBACK_TYPE);
 		char *attrs = method_attrs (methods[mi].flags);
 		ut64 addr = (has_ptrs && method_ptrs)? method_ptrs[mi]: 0;
 		pj_o (pj);
 		pj_kn (pj, "index", (ut64)mi);
-		pj_string_or_null (pj, "name", mname);
+		pj_ks (pj, "name", mname? mname: r_strf ("method.%zu", mi));
 		pj_string_or_null (pj, "full_name", fullname);
 		pj_kn (pj, "parameter_count", (ut64)methods[mi].parameterCount);
 		pj_kn (pj, "addr", addr);
@@ -780,13 +761,10 @@ static void emit_class_json(PJ *pj,
 		pj_end (pj);
 		free (attrs);
 		free (fullname);
-		free (mname);
 	}
 	pj_end (pj);
 	pj_end (pj);
 	free (base);
-	free (short_name);
-	free (ns);
 	free (name);
 }
 
@@ -801,6 +779,7 @@ static void emit_class_r2(R2UnityMetadata *meta,
 	bool has_ptrs,
 	size_t type_index,
 	bool quiet) {
+	r_strf_buffer (32);
 	const Il2CppTypeDefinition *td = &types[type_index];
 	char *name = r2unity_type_fullname (meta, td, type_index, R2U_NAME_FALLBACK_TYPE);
 	char *r2klass = r2_ic_name ("type", name, type_index);
@@ -822,27 +801,25 @@ static void emit_class_r2(R2UnityMetadata *meta,
 		if (addr <= 0x1000) {
 			continue;
 		}
-		char *mname = method_name_or_fallback (meta, &methods[mi], mi);
-		char *r2meth = r2_ic_name ("method", mname, mi);
+		const char *mname = r2unity_string_at (meta, methods[mi].nameIndex);
+		char *r2meth = r2_ic_name ("method", mname? mname: r_strf ("method.%zu", mi), mi);
 		printf ("'@0x%" PFMT64x "'ic+ %s.%s\n", addr, r2klass, r2meth);
 		free (r2meth);
-		free (mname);
 	}
 
 	if (!quiet) {
 		int fstart = td->fieldStart;
 		for (int k = 0; fields && k < td->field_count && fstart >= 0 && (size_t)(fstart + k) < field_count; k++) {
 			size_t fi = (size_t)(fstart + k);
-			char *fname = field_name_or_fallback (meta, &fields[fi], fi);
+			const char *fname = r2unity_string_at (meta, fields[fi].nameIndex);
 			char *ftype = type_name_from_index (meta, types, type_count, fields[fi].typeIndex, true);
 			printf ("# field %s.%s %s type_index=%d token=0x%08x\n",
 				r2klass,
-				fname? fname: "-",
+				fname? fname: r_strf ("field.%zu", fi),
 				ftype? ftype: "-",
 				fields[fi].typeIndex,
 				fields[fi].token);
 			free (ftype);
-			free (fname);
 		}
 	}
 	free (r2klass);
@@ -912,9 +889,8 @@ static int emit_classes(R2UnityMetadata *meta, const char *exe_path, const char 
 		for (size_t i = 0; i < max; i++) {
 			// the assembly of each class, e.g. Assembly-CSharp.dll
 			const int ii = type2img? type2img[i]: -1;
-			char *image = ii >= 0? r2unity_get_string (meta, images[ii].nameIndex): NULL;
+			const char *image = ii >= 0? r2unity_string_at (meta, images[ii].nameIndex): NULL;
 			emit_class_json (pj, meta, types, type_count, methods, method_count, fields, field_count, interfaces, interface_count, method_ptrs, has_ptrs, image, i);
-			free (image);
 		}
 		R_FREE (type2img);
 		R_FREE (images);

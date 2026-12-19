@@ -145,13 +145,6 @@ static char *read_cstr_at(R2UnityNativeView *view, ut64 va) {
 	return NULL;
 }
 
-static bool image_name_eq(const char *module_name, const char *image_name) {
-	if (!module_name || !image_name) {
-		return false;
-	}
-	return !strcmp (r_file_basename (module_name), r_file_basename (image_name));
-}
-
 typedef struct {
 	R2UnityMetadata *meta;
 	Il2CppImageDefinition *images;
@@ -181,11 +174,10 @@ static int image_index_by_name(R2UnityMethodTables *tables, const char *module_n
 	if (!module_name || !*module_name) {
 		return -1;
 	}
+	const char *base = r_file_basename (module_name);
 	for (size_t i = 0; i < tables->image_count; i++) {
-		char *name = r2unity_get_string (tables->meta, tables->images[i].nameIndex);
-		bool match = image_name_eq (module_name, name);
-		free (name);
-		if (match) {
+		const char *name = r2unity_string_at (tables->meta, tables->images[i].nameIndex);
+		if (name && !strcmp (base, r_file_basename (name))) {
 			return (int)i;
 		}
 	}

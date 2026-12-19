@@ -33,10 +33,8 @@ recover:
 	require Unity asset-deserialization tooling (AssetStudio,
 	UnityEX, AssetRipper).
 
-`r2unity -z` is *only* about bucket #2 — the managed `ldstr`
-literals. The metadata identifier pool (bucket #1) is already used
-implicitly through every name-returning API (`r2unity_get_string`);
-it is not dumped wholesale today.
+`r2unity -z` lists the managed `ldstr` literals. Name lookups use
+the metadata identifier pool.
 
 ## 1. On-disk layout
 
@@ -54,11 +52,12 @@ are aggressively de-duplicated: the packer emits each unique UTF-8
 byte sequence once and lets all references point to the same
 offset.
 
-`nameIndex` values that point **into the middle** of an existing
-string rather than at its start. r2unity's `r2unity_get_string()`
-handles this by walking backward from `index` until it finds a NUL
-byte, then reading forward. This is a documented tolerance baked
-into Il2CppDumper too.
+Some `nameIndex` values point **into the middle** of an identifier.
+`r2unity_string_at()` walks back to its start and returns a borrowed,
+read-only pointer. The metadata and its input must remain alive and
+unchanged while the caller uses the pointer. Use `r2unity_get_string()`
+for an owned copy that the caller can modify and free. Both functions
+return `NULL` for empty names and out-of-range indices.
 
 ### 1.2 Managed string-literal table
 
@@ -182,7 +181,9 @@ This keeps output terminal-safe and deterministic across locales.
 	from neighbouring indices.
 - `r2unity_read_string_literal(meta, &row, &out_bytes, &out_len)` —
 	bounds-checks the row against `stringLiteralDataSize` and
-	returns a freshly-allocated copy of the payload. When the row
+	returns an owned copy for nonempty payloads. The copy has a
+	trailing NUL outside `out_len`. Use `out_len` to preserve any
+	embedded NULs. An empty payload yields `NULL` and length zero. When the row
 	points outside the payload region, returns `false` and the CLI
 	substitutes `<invalid>`.
 - `emit_string_literals()` in `src/main.c` — formats the dump for
@@ -211,10 +212,11 @@ Example:
 
 ### 4.3 Performance and memory
 
-The payload region is mapped as an `RBuffer` slice
-(`r_buf_new_slice`), so no eager copy happens. Each `ldstr` row is
-decoded with endian-safe LE reads. Payloads are copied lazily, one
-per `r2unity_read_string_literal()` call.
+The CLI and core plugin read identifiers directly from the metadata
+bytes when the pool ends in a NUL. For other buffer backends or an
+unterminated pool, the parser makes one bounded, terminated copy.
+Literal payloads are copied lazily, one per
+`r2unity_read_string_literal()` call.
 
 ## 5. What `-z` does not currently decode
 

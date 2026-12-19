@@ -141,6 +141,27 @@ def main():
         assert classes["classes"][0]["base"] == "object"
         assert [m["return_type"] for m in symbols["methods"]] == ["object", "object"]
         assert all(m["signature"].endswith("):object") for m in symbols["methods"])
+
+        # A name may start inside an identifier. An unterminated final name
+        # must stop at the table boundary, even with nonzero bytes after it.
+        data = metadata()
+        strings, size = struct.unpack_from("<II", data, 8 + 2 * 8)
+        struct.pack_into("<I", data, 8 + 2 * 8 + 4, size - 1)
+        data[strings + size - 1] = ord("!")
+        run_index = data.index(b"Run\0", strings) - strings
+        missing_index = data.index(b"Missing", strings) - strings
+        for first, second, expected in [
+            (run_index + 1, missing_index, ["Run", "Missing"]),
+            # One past the table and the empty string both require fallbacks.
+            (size - 1, 0, ["method.0", "method.1"]),
+        ]:
+            struct.pack_into("<I", data, methods, first)
+            struct.pack_into("<I", data, methods + 36, second)
+            path.write_bytes(data)
+            classes, = run("r2unity-cj")
+            listing = json.loads(subprocess.check_output([str(cli), "-c", "-j", str(path)], timeout=30))
+            for result in (classes, listing):
+                assert [m["name"] for m in result["classes"][0]["methods"]] == expected
         path.write_bytes(metadata())
 
         # Two bin objects can share an fd. Loading the first by name loses the second base.

@@ -66,11 +66,11 @@ static void pj_property_hex32(PJ *pj, const char *name, ut32 value) {
 	pj_property_str (pj, name, buf);
 }
 
-static char *assembly_image_name(R2UnityMetadata *meta, const Il2CppImageDefinition *imgs, size_t img_count, const Il2CppAssemblyDefinition *a) {
+static const char *assembly_image_name(R2UnityMetadata *meta, const Il2CppImageDefinition *imgs, size_t img_count, const Il2CppAssemblyDefinition *a) {
 	if (!imgs || a->image_index < 0 || (size_t)a->image_index >= img_count) {
 		return NULL;
 	}
-	return r2unity_get_string (meta, imgs[a->image_index].nameIndex);
+	return r2unity_string_at (meta, imgs[a->image_index].nameIndex);
 }
 
 static bool assembly_ref_slice(const Il2CppAssemblyDefinition *a, size_t ref_count, size_t *start, size_t *count) {
@@ -91,9 +91,9 @@ static void append_json_components(PJ *pj, R2UnityMetadata *meta, const Il2CppIm
 	pj_ka (pj, "components");
 	for (size_t i = 0; i < asm_count; i++) {
 		const Il2CppAssemblyDefinition *a = &asms[i];
-		char *name = r2unity_get_string (meta, a->aname.name_idx);
-		char *culture = r2unity_get_string (meta, a->aname.culture_idx);
-		char *img_name = assembly_image_name (meta, imgs, img_count, a);
+		const char *name = r2unity_string_at (meta, a->aname.name_idx);
+		const char *culture = r2unity_string_at (meta, a->aname.culture_idx);
+		const char *img_name = assembly_image_name (meta, imgs, img_count, a);
 		const char *nm = name? name: "";
 		const char *cl = (culture && *culture)? culture: "neutral";
 		const char *img = img_name? img_name: "";
@@ -125,9 +125,6 @@ static void append_json_components(PJ *pj, R2UnityMetadata *meta, const Il2CppIm
 		pj_end (pj);
 		pj_end (pj);
 
-		free (name);
-		free (culture);
-		free (img_name);
 		free (bomref);
 		free (purl);
 	}
@@ -143,7 +140,7 @@ static void append_json_dependencies(PJ *pj, R2UnityMetadata *meta, const Il2Cpp
 		if (!assembly_ref_slice (a, ref_count, &start, &count)) {
 			continue;
 		}
-		char *name = r2unity_get_string (meta, a->aname.name_idx);
+		const char *name = r2unity_string_at (meta, a->aname.name_idx);
 		const char *nm = name? name: "";
 		char ver[64];
 		sbom_version (ver, sizeof (ver), a);
@@ -157,17 +154,15 @@ static void append_json_dependencies(PJ *pj, R2UnityMetadata *meta, const Il2Cpp
 				continue;
 			}
 			const Il2CppAssemblyDefinition *r = &asms[ridx];
-			char *rname = r2unity_get_string (meta, r->aname.name_idx);
+			const char *rname = r2unity_string_at (meta, r->aname.name_idx);
 			char rver[64];
 			sbom_version (rver, sizeof (rver), r);
 			char *rref = bomref_new (rname? rname: "", rver);
 			pj_s (pj, rref? rref: "");
-			free (rname);
 			free (rref);
 		}
 		pj_end (pj);
 		pj_end (pj);
-		free (name);
 		free (bomref);
 	}
 	pj_end (pj);
@@ -218,9 +213,9 @@ static char *sbom_text_tostring(R2UnityMetadata *meta, const char *exe_path, con
 	r_strbuf_append (sb, "NAME\tVERSION\tCULTURE\tIMAGE\tIMAGE_INDEX\tTOKEN\tPUBLIC_KEY_TOKEN\n");
 	for (size_t i = 0; i < asm_count; i++) {
 		const Il2CppAssemblyDefinition *a = &asms[i];
-		char *name = r2unity_get_string (meta, a->aname.name_idx);
-		char *culture = r2unity_get_string (meta, a->aname.culture_idx);
-		char *img_name = assembly_image_name (meta, imgs, img_count, a);
+		const char *name = r2unity_string_at (meta, a->aname.name_idx);
+		const char *culture = r2unity_string_at (meta, a->aname.culture_idx);
+		const char *img_name = assembly_image_name (meta, imgs, img_count, a);
 		char ver[64];
 		char pkt_hex[17];
 		const char *pkt = "-";
@@ -237,9 +232,6 @@ static char *sbom_text_tostring(R2UnityMetadata *meta, const char *exe_path, con
 			a->image_index,
 			a->token,
 			pkt);
-		free (name);
-		free (culture);
-		free (img_name);
 	}
 	r_strbuf_append (sb, "\nDependencies:\n");
 	bool any_dep = false;
@@ -250,7 +242,7 @@ static char *sbom_text_tostring(R2UnityMetadata *meta, const char *exe_path, con
 		if (!assembly_ref_slice (a, ref_count, &start, &count)) {
 			continue;
 		}
-		char *name = r2unity_get_string (meta, a->aname.name_idx);
+		const char *name = r2unity_string_at (meta, a->aname.name_idx);
 		char ver[64];
 		sbom_version (ver, sizeof (ver), a);
 		text_bomref (sb, name? name: "", ver);
@@ -262,7 +254,7 @@ static char *sbom_text_tostring(R2UnityMetadata *meta, const char *exe_path, con
 				continue;
 			}
 			const Il2CppAssemblyDefinition *r = &asms[ridx];
-			char *rname = r2unity_get_string (meta, r->aname.name_idx);
+			const char *rname = r2unity_string_at (meta, r->aname.name_idx);
 			char rver[64];
 			sbom_version (rver, sizeof (rver), r);
 			if (!first_ref) {
@@ -270,14 +262,12 @@ static char *sbom_text_tostring(R2UnityMetadata *meta, const char *exe_path, con
 			}
 			first_ref = false;
 			text_bomref (sb, rname? rname: "", rver);
-			free (rname);
 		}
 		if (first_ref) {
 			r_strbuf_append (sb, "-");
 		}
 		r_strbuf_append (sb, "\n");
 		any_dep = true;
-		free (name);
 	}
 	if (!any_dep) {
 		r_strbuf_append (sb, "-\n");

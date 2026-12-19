@@ -373,6 +373,38 @@ R_API RBuffer *r2unity_buf_load(const char *path) {
 	return buf;
 }
 
+// A final NUL bounds every identifier, even if an index points inside a name.
+// The CLI and core plugin already own the bytes. For other buffer backends
+// and unterminated tables, make one terminated copy of the bounded slice.
+static bool init_string_data(R2UnityMetadata *meta) {
+	ut64 size = r_buf_size (meta->strings);
+	if (!size) {
+		return true;
+	}
+	if (size >= SIZE_MAX) {
+		return false;
+	}
+	RBuffer *buf = meta->buf;
+	if (buf->type == R_BUFFER_BYTES && (ut64)meta->stringOffset + size <= r_buf_size (buf)) {
+		const char *data = (const char *)buf->rb_bytes->buf + meta->stringOffset;
+		if (!data[size - 1]) {
+			meta->string_data = data;
+			meta->string_data_size = size;
+			return true;
+		}
+	}
+	char *copy = malloc (size + 1);
+	if (!copy || r_buf_read_at (meta->strings, 0, (ut8 *)copy, size) != (st64)size) {
+		free (copy);
+		return false;
+	}
+	copy[size] = 0;
+	meta->string_copy = copy;
+	meta->string_data = copy;
+	meta->string_data_size = size;
+	return true;
+}
+
 R_API R2UnityMetadata *r2unity_parse_metadata(RBuffer *buf) {
 	R_RETURN_VAL_IF_FAIL (buf, NULL);
 	ut8 preamble[8];
@@ -453,7 +485,11 @@ R_API R2UnityMetadata *r2unity_parse_metadata(RBuffer *buf) {
 		r2unity_free_metadata (meta);
 		return NULL;
 	}
-	meta->strings = r_buf_new_slice (buf, meta->stringOffset, meta->stringSize);
+	meta->strings = r_buf_new_slice (buf, meta->stringOffset, s[R2U_SEC_STRINGS].size);
+	if (!meta->strings || !init_string_data (meta)) {
+		r2unity_free_metadata (meta);
+		return NULL;
+	}
 	meta->string_literals = r_buf_new_slice (buf, meta->stringLiteralOffset, meta->stringLiteralSize);
 	R_LOG_DEBUG ("meta version=%d strings=%u@0x%x methods=%d@0x%x types=%d@0x%x",
 		meta->version, (unsigned)meta->stringSize, (unsigned)meta->stringOffset,
@@ -479,6 +515,7 @@ R_API void r2unity_free_metadata(R2UnityMetadata *meta) {
 	}
 	r_unref (meta->strings);
 	r_unref (meta->string_literals);
+	free (meta->string_copy);
 	if (meta->byval_rows) {
 		ht_uu_free (meta->byval_rows);
 	}
@@ -577,45 +614,20 @@ R_API ut64 r2unity_metadata_header_size(R2UnityMetadata *meta) {
 	return header_size_for (meta->version);
 }
 
+R_API const char *r2unity_string_at(const R2UnityMetadata *meta, uint32_t index) {
+	if (!meta || index >= meta->string_data_size) {
+		return NULL;
+	}
+	const char *data = meta->string_data;
+	while (index && data[index - 1]) {
+		index--;
+	}
+	return data[index]? data + index: NULL;
+}
+
 R_API char *r2unity_get_string(R2UnityMetadata *meta, uint32_t index) {
-	R_RETURN_VAL_IF_FAIL (meta, NULL);
-	ut64 size = meta->strings? r_buf_size (meta->strings): 0;
-	if (index >= size) {
-		return NULL;
-	}
-	// r2unity_buf_load returns a byte buffer. Keep the slice path for other backends.
-	if (meta->buf && meta->buf->type == R_BUFFER_BYTES && size <= INT_MAX
-			&& (ut64)meta->stringOffset + size <= r_buf_size (meta->buf)) {
-		const char *strings = (const char *)meta->buf->rb_bytes->buf + meta->stringOffset;
-		while (index && strings[index - 1]) {
-			index--;
-		}
-		return strings[index]? r_str_ndup (strings + index, (int)(size - index)): NULL;
-	}
-	// Align index to the beginning of the string in case it points mid-string
-	ut64 idx = index;
-	while (idx > 0) {
-		ut8 bprev = 0;
-		if (r_buf_read_at (meta->strings, idx - 1, &bprev, 1) != 1 || !bprev) {
-			break;
-		}
-		idx--;
-	}
-	// Read until null terminator
-	ut64 len = 0;
-	ut8 byte;
-	while (r_buf_read_at (meta->strings, idx + len, &byte, 1) == 1 && byte) {
-		len++;
-	}
-	if (!len) {
-		return NULL;
-	}
-	char *str = R_NEWS (char, len + 1);
-	if (str) {
-		r_buf_read_at (meta->strings, idx, (ut8 *)str, len);
-		str[len] = 0;
-	}
-	return str;
+	const char *name = r2unity_string_at (meta, index);
+	return name? strdup (name): NULL;
 }
 
 R_API char *r2unity_type_fullname(R2UnityMetadata *meta, const Il2CppTypeDefinition *td, size_t type_idx, int flags) {
@@ -623,67 +635,45 @@ R_API char *r2unity_type_fullname(R2UnityMetadata *meta, const Il2CppTypeDefinit
 	if (!td) {
 		return NULL;
 	}
-	char *ns = r2unity_get_string (meta, td->namespaceIndex);
-	char *tn = r2unity_get_string (meta, td->nameIndex);
-	char *out = NULL;
-	if (ns && *ns && tn && *tn) {
-		out = r_str_newf ("%s.%s", ns, tn);
-	} else if (tn && *tn) {
-		out = strdup (tn);
-	} else if (flags & R2U_NAME_FALLBACK_TYPE) {
-		out = r_str_newf ("type.%zu", type_idx);
+	const char *tn = r2unity_string_at (meta, td->nameIndex);
+	if (!tn) {
+		return (flags & R2U_NAME_FALLBACK_TYPE)? r_str_newf ("type.%zu", type_idx): NULL;
 	}
-	free (ns);
-	free (tn);
-	return out;
+	const char *ns = r2unity_string_at (meta, td->namespaceIndex);
+	return ns? r_str_newf ("%s.%s", ns, tn): strdup (tn);
 }
 
 R_API char *r2unity_method_fullname(R2UnityMetadata *meta, const Il2CppMethodDefinition *m, const Il2CppTypeDefinition *td, size_t type_idx, int flags) {
 	R_RETURN_VAL_IF_FAIL (meta && m, NULL);
-	char *mn = r2unity_get_string (meta, m->nameIndex);
+	const char *mn = r2unity_string_at (meta, m->nameIndex);
 	if (!mn) {
 		return NULL;
 	}
-	char *out = NULL;
-	if (flags & R2U_NAME_FALLBACK_TYPE) {
-		const bool with_params = flags & R2U_NAME_WITH_PARAMS;
-		char *owner = r2unity_type_fullname (meta, td, type_idx, flags);
-		if (owner && *owner) {
-			out = with_params
-				? r_str_newf ("%s.%s(%u)", owner, mn, (unsigned)m->parameterCount)
-				: r_str_newf ("%s.%s", owner, mn);
-		} else {
-			out = with_params
-				? r_str_newf ("%s(%u)", mn, (unsigned)m->parameterCount)
-				: strdup (mn);
-		}
-		free (owner);
-		free (mn);
-		return out;
+	const char *ns = td? r2unity_string_at (meta, td->namespaceIndex): NULL;
+	const char *tn = td? r2unity_string_at (meta, td->nameIndex): NULL;
+	r_strf_buffer (32);
+	if (td && !tn && (flags & R2U_NAME_FALLBACK_TYPE)) {
+		tn = r_strf ("type.%zu", type_idx);
+		ns = NULL;
 	}
-
-	char *ns = td? r2unity_get_string (meta, td->namespaceIndex): NULL;
-	char *tn = td? r2unity_get_string (meta, td->nameIndex): NULL;
+	char *out = NULL;
 	if (flags & R2U_NAME_WITH_PARAMS) {
-		if (ns && *ns) {
+		if (ns) {
 			out = r_str_newf ("%s.%s.%s(%u)", ns, tn? tn: "", mn, (unsigned)m->parameterCount);
-		} else if (tn && *tn) {
+		} else if (tn) {
 			out = r_str_newf ("%s.%s(%u)", tn, mn, (unsigned)m->parameterCount);
 		} else {
 			out = r_str_newf ("%s(%u)", mn, (unsigned)m->parameterCount);
 		}
 	} else {
-		if (ns && *ns && tn && *tn) {
+		if (ns && tn) {
 			out = r_str_newf ("%s.%s.%s", ns, tn, mn);
-		} else if (tn && *tn) {
+		} else if (tn) {
 			out = r_str_newf ("%s.%s", tn, mn);
 		} else {
 			out = strdup (mn);
 		}
 	}
-	free (ns);
-	free (tn);
-	free (mn);
 	return out;
 }
 
@@ -728,10 +718,10 @@ R_API bool r2unity_read_string_literal(R2UnityMetadata *meta, const Il2CppString
 		return true;
 	}
 	ut64 end = (ut64)lit->dataIndex + (ut64)lit->length;
-	if (end > (ut64)meta->stringLiteralDataSize) {
+	if (end > meta->sections[R2U_SEC_STRING_LITERAL_DATA].size || lit->length == UT32_MAX) {
 		return false;
 	}
-	ut8 *bytes = R_NEWS (ut8, lit->length);
+	ut8 *bytes = malloc ((size_t)lit->length + 1);
 	if (!bytes) {
 		return false;
 	}
@@ -739,6 +729,7 @@ R_API bool r2unity_read_string_literal(R2UnityMetadata *meta, const Il2CppString
 		R_FREE (bytes);
 		return false;
 	}
+	bytes[lit->length] = 0;
 	*out_bytes = bytes;
 	*out_len = lit->length;
 	return true;
@@ -1013,7 +1004,7 @@ R_API char *r2unity_method_signature(R2UnityMetadata *meta, const Il2CppMethodDe
 		char *type_name = parameter
 			? r2unity_type_name_from_index (meta, types, type_count, parameter->typeIndex, fallback)
 			: NULL;
-		char *parameter_name = parameter? r2unity_get_string (meta, parameter->nameIndex): NULL;
+		const char *parameter_name = parameter? r2unity_string_at (meta, parameter->nameIndex): NULL;
 		r_strbuf_appendf (sb, "%s%s", i? ",": "",
 			type_name? type_name: "unknown");
 		if (R_STR_ISNOTEMPTY (parameter_name)) {
@@ -1021,7 +1012,6 @@ R_API char *r2unity_method_signature(R2UnityMetadata *meta, const Il2CppMethodDe
 		} else {
 			r_strbuf_appendf (sb, ":arg%zu", i);
 		}
-		free (parameter_name);
 		free (type_name);
 	}
 	r_strbuf_appendf (sb, "):%s", return_type? return_type: "unknown");
@@ -1471,21 +1461,18 @@ static uint8_t attribute_range_interop_kind(
 		if (declaring < 0 || (size_t)declaring >= ntypes) {
 			continue;
 		}
-		const char *name = r2unity_get_string (meta, types[declaring].nameIndex);
+		const char *name = r2unity_string_at (meta, types[declaring].nameIndex);
 		if (!name) {
 			continue;
 		}
 		if (!strcmp (name, "MonoPInvokeCallbackAttribute")) {
 			kind = R2U_INTEROP_REVERSE_PINVOKE;
-			free ((void *)name);
 			break;
 		}
 		if (!strcmp (name, "UnmanagedCallersOnlyAttribute")) {
 			kind = R2U_INTEROP_UNMANAGED_ONLY;
-			free ((void *)name);
 			break;
 		}
-		free ((void *)name);
 	}
 	R_FREE (blob);
 	return kind;

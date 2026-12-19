@@ -51,8 +51,6 @@ typedef struct {
 	size_t sidecar_count;
 	RBuffer *buf;
 	Sdb *kv;
-	ut8 *strings;
-	ut64 strings_size;
 } R2UnityBinObj;
 
 static R2UnityBinObj *get_obj(RBinFile *bf) {
@@ -136,21 +134,6 @@ static char *bgdatabase_addon_assembly(const char *type) {
 		end = comma + strlen (comma);
 	}
 	return r_str_ndup (comma, (int)(end - comma));
-}
-
-static char *get_string(R2UnityBinObj *obj, uint32_t index) {
-	if (!obj || !obj->strings || index >= obj->strings_size) {
-		return NULL;
-	}
-	ut64 idx = index;
-	while (idx > 0 && obj->strings[idx - 1]) {
-		idx--;
-	}
-	ut64 len = 0;
-	while (idx + len < obj->strings_size && obj->strings[idx + len]) {
-		len++;
-	}
-	return len? r_str_ndup ((const char *)obj->strings + idx, (int)len): NULL;
 }
 
 static bool valid_wire_version(int32_t version) {
@@ -329,18 +312,6 @@ static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
 		free (obj);
 		return false;
 	}
-	if (obj->kind == R2UNITY_BIN_METADATA) {
-		Il2CppMetadataSection strings_sec;
-		r2unity_metadata_section (obj->meta, R2U_SEC_STRINGS, &strings_sec);
-		obj->strings_size = strings_sec.size;
-		if (obj->strings_size) {
-			obj->strings = R_NEWS (ut8, obj->strings_size);
-			if (obj->strings && r_buf_read_at (obj->buf, strings_sec.offset, obj->strings, obj->strings_size) != (st64)obj->strings_size) {
-				R_FREE (obj->strings);
-				obj->strings_size = 0;
-			}
-		}
-	}
 	obj->kv = sdb_new0 ();
 	if (!obj->kv) {
 		r2unity_free_metadata (obj->meta);
@@ -349,7 +320,6 @@ static bool load(RBinFile *bf, RBuffer *buf, ut64 loadaddr) {
 		r2unity_resource_pack_free (obj->resource_pack);
 		free (obj->resource_origin);
 		r_unref (obj->buf);
-		R_FREE (obj->strings);
 		free (obj);
 		return false;
 	}
@@ -378,7 +348,6 @@ static void destroy(RBinFile *bf) {
 	free (obj->resource_origin);
 	clear_resource_data (obj);
 	r_unref (obj->buf);
-	R_FREE (obj->strings);
 	free (obj);
 }
 
@@ -960,13 +929,12 @@ static bool symbols_fill(RBinFile *bf, R2UnitySymbolSink *ret) {
 	Il2CppMetadataSection image_sec;
 	r2unity_metadata_section (meta, R2U_SEC_IMAGES, &image_sec);
 	for (size_t i = 0; images && i < image_count; i++) {
-		char *name = get_string (obj, images[i].nameIndex);
+		const char *name = r2unity_string_at (meta, images[i].nameIndex);
 		if (name) {
 			char *sname = r_str_newf ("image.%s", name);
 			RBinSymbol *sym = new_symbol (sname, image_sec.offset + i * image_entry, image_entry, R_BIN_TYPE_OBJECT_STR, R_BIN_ATTR_READONLY, NULL, ordinal++);
 			append_symbol (ret, sym);
 			free (sname);
-			free (name);
 		}
 	}
 
@@ -976,13 +944,12 @@ static bool symbols_fill(RBinFile *bf, R2UnitySymbolSink *ret) {
 	Il2CppMetadataSection asm_sec;
 	r2unity_metadata_section (meta, R2U_SEC_ASSEMBLIES, &asm_sec);
 	for (size_t i = 0; asms && i < asm_count; i++) {
-		char *name = get_string (obj, asms[i].aname.name_idx);
+		const char *name = r2unity_string_at (meta, asms[i].aname.name_idx);
 		if (name) {
 			char *sname = r_str_newf ("assembly.%s", name);
 			RBinSymbol *sym = new_symbol (sname, asm_sec.offset + i * asm_entry, asm_entry, R_BIN_TYPE_OBJECT_STR, R_BIN_ATTR_READONLY, NULL, ordinal++);
 			append_symbol (ret, sym);
 			free (sname);
-			free (name);
 		}
 	}
 
@@ -1016,7 +983,7 @@ static bool symbols_fill(RBinFile *bf, R2UnitySymbolSink *ret) {
 		if (!name) {
 			continue;
 		}
-		char *mn = get_string (obj, methods[i].nameIndex);
+		const char *mn = r2unity_string_at (meta, methods[i].nameIndex);
 		char *classname = NULL;
 		if (td) {
 			classname = r2unity_type_fullname (meta, td, type_idx, R2U_NAME_FALLBACK_TYPE);
@@ -1040,7 +1007,6 @@ static bool symbols_fill(RBinFile *bf, R2UnitySymbolSink *ret) {
 		}
 		append_symbol (ret, sym);
 		free (classname);
-		free (mn);
 		free (name);
 	}
 
@@ -1138,8 +1104,8 @@ static RList *classes(RBinFile *bf) {
 	ut64 method_entry = r2unity_metadata_section_entry_size (meta, R2U_SEC_METHODS);
 
 	for (size_t i = 0; types && i < type_count; i++) {
-		char *ns = get_string (obj, types[i].namespaceIndex);
-		char *tn = get_string (obj, types[i].nameIndex);
+		const char *ns = r2unity_string_at (meta, types[i].namespaceIndex);
+		const char *tn = r2unity_string_at (meta, types[i].nameIndex);
 		char *base = r2unity_type_name_from_index (meta, types, type_count,
 			types[i].parentIndex, false);
 		char *fallback = NULL;
@@ -1166,7 +1132,7 @@ static RList *classes(RBinFile *bf) {
 		for (int k = 0; fields && k < fields_in_type && field_start >= 0
 				&& (size_t)(field_start + k) < field_count; k++) {
 			size_t fi = (size_t)(field_start + k);
-			char *field_name = get_string (obj, fields[fi].nameIndex);
+			const char *field_name = r2unity_string_at (meta, fields[fi].nameIndex);
 			char *field_type = r2unity_type_name_from_index (meta, types, type_count,
 				fields[fi].typeIndex, true);
 #if R2UNITY_BIN_VEC_ABI
@@ -1181,7 +1147,6 @@ static RList *classes(RBinFile *bf) {
 			}
 #endif
 			free (field_type);
-			free (field_name);
 		}
 		int start = types[i].methodStart;
 		int count = types[i].method_count;
@@ -1194,7 +1159,7 @@ static RList *classes(RBinFile *bf) {
 				td = &types[type_idx];
 			}
 			char *mname = r2unity_method_fullname (meta, &methods[mi], td, type_idx, R2U_NAME_WITH_PARAMS | R2U_NAME_FALLBACK_TYPE);
-			char *raw = get_string (obj, methods[mi].nameIndex);
+			const char *raw = r2unity_string_at (meta, methods[mi].nameIndex);
 			RBinSymbol *sym = new_symbol (mname? mname: raw, method_sec.offset + mi * method_entry, method_entry, R_BIN_TYPE_METH_STR, method_attr (methods[mi].flags, raw), NULL, (int)mi);
 			if (sym) {
 				char *signature = r2unity_method_signature (meta, &methods[mi], td, type_idx,
@@ -1213,14 +1178,11 @@ static RList *classes(RBinFile *bf) {
 #endif
 			}
 			append_class_method (klass, sym);
-			free (raw);
 			free (mname);
 		}
 		r_list_append (ret, klass);
 		free (base);
 		free (fallback);
-		free (tn);
-		free (ns);
 	}
 
 	R_FREE (fields);
@@ -1270,23 +1232,25 @@ static void append_bin_string(R2UnityStringSink *ret, char *text, ut64 paddr, ut
 #endif
 
 static void add_metadata_strings(R2UnityBinObj *obj, R2UnityStringSink *ret, ut32 *ordinal) {
-	if (!obj->strings || !obj->strings_size) {
+	const char *data = obj->meta->string_data;
+	size_t size = obj->meta->string_data_size;
+	if (!data || !size) {
 		return;
 	}
 	Il2CppMetadataSection sec;
 	r2unity_metadata_section (obj->meta, R2U_SEC_STRINGS, &sec);
 	ut64 i = 0;
-	while (i < obj->strings_size) {
-		while (i < obj->strings_size && !obj->strings[i]) {
+	while (i < size) {
+		while (i < size && !data[i]) {
 			i++;
 		}
 		ut64 start = i;
-		while (i < obj->strings_size && obj->strings[i]) {
+		while (i < size && data[i]) {
 			i++;
 		}
 		ut64 len = i - start;
 		if (len > 1 && len < R_BIN_SIZEOF_STRINGS) {
-			char *text = r_str_ndup ((const char *)obj->strings + start, (int)len);
+			char *text = r_str_ndup (data + start, (int)len);
 			append_bin_string (ret, text, sec.offset + start, (ut32)(len + 1), (*ordinal)++);
 		}
 		i++;
@@ -1303,10 +1267,10 @@ static void add_literal_strings(R2UnityBinObj *obj, R2UnityStringSink *ret, ut32
 			continue;
 		}
 		if (len > 1 && len < R_BIN_SIZEOF_STRINGS) {
-			char *text = r_str_ndup ((const char *)bytes, (int)len);
-			append_bin_string (ret, text, obj->meta->stringLiteralDataOffset + lits[i].dataIndex, (ut32)len, (*ordinal)++);
+			append_bin_string (ret, (char *)bytes, obj->meta->stringLiteralDataOffset + lits[i].dataIndex, (ut32)len, (*ordinal)++);
+		} else {
+			free (bytes);
 		}
-		R_FREE (bytes);
 	}
 	R_FREE (lits);
 }
@@ -1489,7 +1453,7 @@ static RList *libs(RBinFile *bf) {
 	size_t count = 0;
 	Il2CppAssemblyDefinition *asms = r2unity_get_assemblies (obj->meta, &count);
 	for (size_t i = 0; asms && i < count; i++) {
-		char *name = get_string (obj, asms[i].aname.name_idx);
+		char *name = r2unity_get_string (obj->meta, asms[i].aname.name_idx);
 		if (name) {
 			r_list_append (ret, name);
 		}

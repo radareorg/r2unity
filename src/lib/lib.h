@@ -79,6 +79,9 @@ typedef struct {
 	HtUU *byval_rows;
 	size_t byval_count;
 	char **byval_names;
+	const char *string_data;
+	size_t string_data_size;
+	char *string_copy;
 } R2UnityMetadata;
 
 typedef struct {
@@ -266,11 +269,14 @@ typedef struct {
 R_API RBuffer *r2unity_buf_load(const char *path);
 R_API R2UnityMetadata *r2unity_parse_metadata(RBuffer *buf);
 R_API void r2unity_free_metadata(R2UnityMetadata *meta);
+/* Borrowed identifier, valid while the metadata and its input stay unchanged. */
+R_API const char *r2unity_string_at(const R2UnityMetadata *meta, uint32_t index);
 /* Caller owns the returned string and must free() it. NULL on missing/empty. */
 R_API char *r2unity_get_string(R2UnityMetadata *meta, uint32_t index);
 R_API char *r2unity_type_fullname(R2UnityMetadata *meta, const Il2CppTypeDefinition *td, size_t type_idx, int flags);
 R_API char *r2unity_method_fullname(R2UnityMetadata *meta, const Il2CppMethodDefinition *m, const Il2CppTypeDefinition *td, size_t type_idx, int flags);
 R_API Il2CppStringLiteral *r2unity_get_string_literals(R2UnityMetadata *meta, size_t *count);
+/* Nonempty literals return owned bytes with a trailing NUL outside out_len. */
 R_API bool r2unity_read_string_literal(R2UnityMetadata *meta, const Il2CppStringLiteral *lit, ut8 **out_bytes, size_t *out_len);
 R_API Il2CppTypeDefinition *r2unity_get_type_definitions(R2UnityMetadata *meta, size_t *count);
 R_API Il2CppMethodDefinition *r2unity_get_method_definitions(R2UnityMetadata *meta, size_t *count);
