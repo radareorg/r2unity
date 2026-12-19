@@ -2,6 +2,7 @@
 #define R2UNITY_LIB_H
 
 #include <r_util.h>
+#include <sdb/ht_uu.h>
 
 #if !defined(R2_BIN_H) && !defined(R2_BIN_DWARF_H)
 typedef struct r_bin_t RBin;
@@ -75,6 +76,7 @@ typedef struct {
 	int typeDefinitionIndexSize;
 	int genericContainerIndexSize;
 	int parameterIndexSize;
+	HtUU *byval_rows;
 } R2UnityMetadata;
 
 typedef struct {
@@ -286,6 +288,7 @@ R_API R2UnityInterop *r2unity_enumerate_pinvokes(R2UnityMetadata *meta, size_t *
  * Pre-v29 metadata returns NULL (attribute ctor args live in generator stubs). */
 R_API R2UnityInterop *r2unity_enumerate_reverse_pinvokes(R2UnityMetadata *meta, size_t *count);
 R_API bool r2unity_enrich_reverse_pinvokes_native(R2UnityMetadata *meta, const char *path, const R2UnityNativeOptions *options, R2UnityInterop **items, size_t *count);
+R_API bool r2unity_enrich_reverse_pinvokes_native_rbin(R2UnityMetadata *meta, RBin *bin, RBinFile *bf, const R2UnityNativeOptions *options, R2UnityInterop **items, size_t *count);
 R_API void r2unity_free_interop(R2UnityInterop *items, size_t count);
 R_API char *r2unity_sbom_tostring(R2UnityMetadata *meta, const char *exe_path, const char *metadata_path, R2UnitySbomFormat format);
 R_API const char *r2unity_unity_range_from_wire(int wire);

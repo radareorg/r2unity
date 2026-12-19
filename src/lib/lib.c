@@ -358,9 +358,7 @@ static size_t header_size_for(int32_t version) {
 	return R2U_HDR_V29;
 }
 
-// the whole file in memory: the parser reads strings a byte at a time, and a
-// file buffer turns each byte into a seek and a read, which several r2
-// sessions on the same metadata turn into kernel contention
+// Keep metadata in memory so name lookups can read the string table directly.
 R_API RBuffer *r2unity_buf_load(const char *path) {
 	R_RETURN_VAL_IF_FAIL (path, NULL);
 	size_t size = 0;
@@ -481,6 +479,9 @@ R_API void r2unity_free_metadata(R2UnityMetadata *meta) {
 	}
 	r_unref (meta->strings);
 	r_unref (meta->string_literals);
+	if (meta->byval_rows) {
+		ht_uu_free (meta->byval_rows);
+	}
 	R_FREE (meta);
 }
 
@@ -572,8 +573,18 @@ R_API ut64 r2unity_metadata_header_size(R2UnityMetadata *meta) {
 
 R_API char *r2unity_get_string(R2UnityMetadata *meta, uint32_t index) {
 	R_RETURN_VAL_IF_FAIL (meta, NULL);
-	if (!meta->strings || index >= r_buf_size (meta->strings)) {
+	ut64 size = meta->strings? r_buf_size (meta->strings): 0;
+	if (index >= size) {
 		return NULL;
+	}
+	// r2unity_buf_load returns a byte buffer. Keep the slice path for other backends.
+	if (meta->buf && meta->buf->type == R_BUFFER_BYTES && size <= INT_MAX
+			&& (ut64)meta->stringOffset + size <= r_buf_size (meta->buf)) {
+		const char *strings = (const char *)meta->buf->rb_bytes->buf + meta->stringOffset;
+		while (index && strings[index - 1]) {
+			index--;
+		}
+		return strings[index]? r_str_ndup (strings + index, (int)(size - index)): NULL;
 	}
 	// Align index to the beginning of the string in case it points mid-string
 	ut64 idx = index;
@@ -901,25 +912,60 @@ static const char *csharp_type_alias(const char *name) {
 	return NULL;
 }
 
-R_API char *r2unity_type_name_from_index(R2UnityMetadata *meta, const Il2CppTypeDefinition *types, size_t type_count, int32_t type_index, bool fallback) {
-	R_RETURN_VAL_IF_FAIL (meta, NULL);
-	if (type_index >= 0) {
-		for (size_t i = 0; types && i < type_count; i++) {
-			if (types[i].byvalTypeIndex != type_index) {
-				continue;
+// Type indices can be sparse. Store row numbers so re-decoding the same
+// metadata doesn't leave pointers into a freed type table.
+static HtUU *index_byval_rows(const Il2CppTypeDefinition *types, size_t count) {
+	HtUU *rows = ht_uu_new0 ();
+	for (size_t i = 0; rows && i < count; i++) {
+		int32_t key = types[i].byvalTypeIndex;
+		if (key >= 0 && !ht_uu_insert (rows, key, i)) {
+			// Keep the first match for duplicate indices.
+			bool found;
+			ht_uu_find (rows, key, &found);
+			if (!found) {
+				ht_uu_free (rows);
+				return NULL;
 			}
-			char *name = r2unity_type_fullname (meta, &types[i], i, R2U_NAME_FALLBACK_TYPE);
-			if (name) {
-				const char *alias = csharp_type_alias (name);
-				if (alias) {
-					free (name);
-					return strdup (alias);
-				}
-			}
-			return name;
 		}
 	}
-	return fallback? r_str_newf ("type_index.%d", type_index): NULL;
+	return rows;
+}
+
+static size_t byval_row(R2UnityMetadata *meta, const Il2CppTypeDefinition *types, size_t count, int32_t index) {
+	if (!types || index < 0 || !count) {
+		return count;
+	}
+	if (count == r2unity_metadata_section_count (meta, R2U_SEC_TYPE_DEFINITIONS)) {
+		if (!meta->byval_rows) {
+			meta->byval_rows = index_byval_rows (types, count);
+		}
+		if (meta->byval_rows) {
+			bool found;
+			ut64 row = ht_uu_find (meta->byval_rows, index, &found);
+			return found? row: count;
+		}
+	}
+	for (size_t i = 0; i < count; i++) {
+		if (types[i].byvalTypeIndex == index) {
+			return i;
+		}
+	}
+	return count;
+}
+
+R_API char *r2unity_type_name_from_index(R2UnityMetadata *meta, const Il2CppTypeDefinition *types, size_t type_count, int32_t type_index, bool fallback) {
+	R_RETURN_VAL_IF_FAIL (meta, NULL);
+	size_t i = byval_row (meta, types, type_count, type_index);
+	if (i >= type_count) {
+		return fallback? r_str_newf ("type_index.%d", type_index): NULL;
+	}
+	char *name = r2unity_type_fullname (meta, &types[i], i, R2U_NAME_FALLBACK_TYPE);
+	const char *alias = name? csharp_type_alias (name): NULL;
+	if (alias) {
+		free (name);
+		return strdup (alias);
+	}
+	return name;
 }
 
 R_API char *r2unity_method_signature(R2UnityMetadata *meta, const Il2CppMethodDefinition *method, const Il2CppTypeDefinition *owner, size_t owner_index, const Il2CppTypeDefinition *types, size_t type_count, const Il2CppParameterDefinition *parameters, size_t parameter_count, bool fallback) {

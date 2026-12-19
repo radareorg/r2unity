@@ -1274,7 +1274,7 @@ R_API bool r2unity_find_method_pointers_rbin(R2UnityMetadata *meta, RBin *bin, R
 	return ok;
 }
 
-static bool enrich_reverse_pinvokes_native_rbin(R2UnityMetadata *meta, RBin *bin, RBinFile *bf, const R2UnityNativeOptions *options, R2UnityInterop **items, size_t *count) {
+R_API bool r2unity_enrich_reverse_pinvokes_native_rbin(R2UnityMetadata *meta, RBin *bin, RBinFile *bf, const R2UnityNativeOptions *options, R2UnityInterop **items, size_t *count) {
 	if (!meta || !bin || !items || !count) {
 		return false;
 	}
@@ -1336,7 +1336,7 @@ R_API bool r2unity_enrich_reverse_pinvokes_native(R2UnityMetadata *meta, const c
 			RBinFileOptions opt;
 			r_bin_file_options_init (&opt, -1, 0, 0, 0);
 			if (r_bin_open (bin, path, &opt)) {
-				ok = enrich_reverse_pinvokes_native_rbin (meta, bin, r_bin_cur (bin), options, items, count);
+				ok = r2unity_enrich_reverse_pinvokes_native_rbin (meta, bin, r_bin_cur (bin), options, items, count);
 			}
 		}
 		// the bin files close their fds through io, free it last

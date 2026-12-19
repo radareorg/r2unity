@@ -97,6 +97,27 @@ def main():
         assert before == after, (before, after)
         assert len(bins) == 1, bins
 
+        # A direct import must preserve existing members and the current seek.
+        setup = "s 0x1030;ic+ Demo..Existing int;"
+        expected, = run(setup + ".r2unity-c*;icj")
+        first, again, seek = run(setup + "r2unity-A;icj;r2unity-A;icj;?vi $$")
+        assert expected == first == again and seek == 0x1030
+
+        # A sparse byvalTypeIndex can refer to row zero. An unresolved
+        # method still belongs in JSON, including its type fallback.
+        data = metadata()
+        methods = struct.unpack_from("<I", data, 8 + 5 * 8)[0]
+        types = struct.unpack_from("<I", data, 8 + 19 * 8)[0]
+        struct.pack_into("<i", data, types + 8, 0x123456)
+        struct.pack_into("<i", data, methods + 8, 0x123456)
+        struct.pack_into("<i", data, methods + 36 + 8, 0x777)
+        (Path(directory) / "global-metadata.dat").write_bytes(data)
+        symbols, comments = run("r2unity-sj;r2unity-AA;CCj")
+        assert [m["return_type"] for m in symbols["methods"]] == ["Demo", "type_index.1911"]
+        assert any(c["offset"] == 0x1020 and "Demo.Run(this;):Demo" in c["name"]
+                   for c in comments)
+        (Path(directory) / "global-metadata.dat").write_bytes(metadata())
+
         # Two bin objects can share an fd. Loading the first by name loses the second base.
         before, after = run("oba 0 0x77c26cd000;iSj;r2unity-A;iSj",
                             binary=(Path(directory) / "libil2cpp.so").resolve())

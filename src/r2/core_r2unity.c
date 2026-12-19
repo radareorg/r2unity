@@ -504,7 +504,16 @@ static bool find_method_pointers(RCore *core, R2UnityMetadata *meta, const char 
 static bool enrich_reverse_pinvokes_native(RCore *core, R2UnityMetadata *meta, const char *path, R2UnityInterop **items, size_t *count) {
 	R2UnityNativeOptions opts = { 0 };
 	RBinFile *bf = native_options_from_core (core, path, &opts);
-	bool ok = path && *path && r2unity_enrich_reverse_pinvokes_native (meta, path, &opts, items, count);
+	// A basename match alone may refer to a different build.
+	char *current = bf && bf->file? r_file_abspath (bf->file): NULL;
+	char *requested = current && path? r_file_abspath (path): NULL;
+	bool ok = requested && !strcmp (current, requested)
+		&& r2unity_enrich_reverse_pinvokes_native_rbin (meta, core->bin, bf, &opts, items, count);
+	free (requested);
+	free (current);
+	if (!ok && path && *path) {
+		ok = r2unity_enrich_reverse_pinvokes_native (meta, path, &opts, items, count);
+	}
 	if (ok && bf && bf->bo->baddr_shift) {
 		for (size_t i = 0; i < *count; i++) {
 			(*items)[i].wrapper_va = native_session_va (bf, (*items)[i].wrapper_va);
@@ -719,7 +728,48 @@ static void emit_class_json(PJ *pj,
 	free (name);
 }
 
-static void emit_class_r2(RCore *core,
+typedef struct {
+	RBinFile *bf;
+	HtPP *existing;
+	RBinLanguage lang;
+} ClassImport;
+
+static void class_import_init(ClassImport *ctx, RCore *core) {
+	ctx->bf = r_bin_cur (core->bin);
+	if (!ctx->bf || !ctx->bf->bo || !ctx->bf->bo->classes || !ctx->bf->bo->classes_ht) {
+		return;
+	}
+	ctx->lang = r_bin_lang_fromstring (r_config_get (core->config, "bin.lang"));
+	// bin.filter may have changed the displayed names since classes_ht was built.
+	ctx->existing = ht_pp_new0 ();
+	if (ctx->existing) {
+		RListIter *iter;
+		RBinClass *klass;
+		r_list_foreach (ctx->bf->bo->classes, iter, klass) {
+			const char *name = r_bin_name_tostring (klass->name);
+			if (name) {
+				ht_pp_insert (ctx->existing, name, klass);
+			}
+		}
+	}
+}
+
+static void class_command(RCore *core, ClassImport *ctx, ut64 addr, const char *fmt, ...) {
+	va_list ap;
+	va_start (ap, fmt);
+	char *cmd = r_str_newvf (fmt, ap);
+	va_end (ap);
+	if (cmd) {
+		if (ctx) {
+			r_core_call_at (core, addr, cmd);
+		} else {
+			r_cons_printf (core->cons, "'@0x%" PFMT64x "'%s\n", addr, cmd);
+		}
+		free (cmd);
+	}
+}
+
+static void emit_class_r2(RCore *core, ClassImport *ctx,
 	R2UnityMetadata *meta,
 	const Il2CppTypeDefinition *types,
 	size_t type_count,
@@ -736,15 +786,27 @@ static void emit_class_r2(RCore *core,
 	char *name = r2unity_type_fullname (meta, td, type_index, R2U_NAME_FALLBACK_TYPE);
 	char *r2klass = r2_ic_name ("type", name, type_index, false);
 	char *base = type_name_from_index (meta, types, type_count, td->parentIndex, false);
-	if (base) {
+	if (ctx) {
+		// ic+ scans every class on a miss. Register new names in the bin index
+		// first, then let ic+ handle attributes, members and cache invalidation.
+		if (ctx->existing && r2klass && !strchr (r2klass, ':')
+				&& !ht_pp_find (ctx->existing, r2klass, NULL)
+				&& !ht_pp_find (ctx->bf->bo->classes_ht, r2klass, NULL)) {
+			RBinClass *klass = r_bin_file_add_class (ctx->bf, r2klass, NULL, 0);
+			if (klass) {
+				klass->origin = R_BIN_CLASS_ORIGIN_USER;
+				klass->attr.lang = ctx->lang;
+			}
+		}
+	} else if (base) {
 		r_cons_printf (core->cons, "# class %s : %s\n", name? name: r2klass, base);
 	} else {
 		r_cons_printf (core->cons, "# class %s\n", name? name: r2klass);
 	}
-	r_cons_printf (core->cons, "'@0x0'ic+ %s\n", r2klass);
+	class_command (core, ctx, 0, "ic+ %s", r2klass);
 	if (base) {
 		char *r2base = r2_ic_name ("type", base, 0, false);
-		r_cons_printf (core->cons, "'@0x0'ic+ %s:%s\n", r2klass, r2base);
+		class_command (core, ctx, 0, "ic+ %s:%s", r2klass, r2base);
 		free (r2base);
 	}
 	free (base);
@@ -753,7 +815,7 @@ static void emit_class_r2(RCore *core,
 			char *iname = type_name_from_index (meta, types, type_count, interfaces[td->interfacesStart + k], false);
 			if (iname) {
 				char *r2iface = r2_ic_name ("type", iname, 0, false);
-				r_cons_printf (core->cons, "'@0x0'ic+ %s:%s\n", r2klass, r2iface);
+				class_command (core, ctx, 0, "ic+ %s:%s", r2klass, r2iface);
 				free (r2iface);
 			}
 			free (iname);
@@ -767,8 +829,14 @@ static void emit_class_r2(RCore *core,
 		addr = addr > 0x1000? addr: 0;
 		char *mname = method_name_or_fallback (meta, &methods[mi], mi);
 		char *r2meth = r2_ic_name ("method", mname, mi, true);
-		r_cons_printf (core->cons, "'@0x%" PFMT64x "'ic+ %s.%s\n", addr, r2klass, r2meth);
-		if (addr) {
+		class_command (core, ctx, addr, "ic+ %s.%s", r2klass, r2meth);
+		if (addr && ctx) {
+			char *flag = r_str_newf ("sym.unity.%s.%s", r2klass, r2meth);
+			if (flag) {
+				r_flag_set (core->flags, flag, addr, 1);
+				free (flag);
+			}
+		} else if (addr) {
 			r_cons_printf (core->cons, "'@0x%" PFMT64x "'f sym.unity.%s.%s 1\n", addr, r2klass, r2meth);
 		}
 		free (r2meth);
@@ -781,7 +849,7 @@ static void emit_class_r2(RCore *core,
 		char *fname = field_name_or_fallback (meta, &fields[fi], fi);
 		char *r2field = r2_ic_name ("field", fname, fi, false);
 		char *ftype = type_name_from_index (meta, types, type_count, fields[fi].typeIndex, true);
-		r_cons_printf (core->cons, "'@0x0'ic+ %s..%s %s\n",
+		class_command (core, ctx, 0, "ic+ %s..%s %s",
 			r2klass,
 			r2field,
 			ftype? ftype: "unknown");
@@ -794,6 +862,7 @@ static void emit_class_r2(RCore *core,
 }
 
 static int cmd_classes(RCore *core, char mode) {
+	int status = 0;
 	const char *metadata_path = resolve_metadata_path (core);
 	RBuffer *buf = NULL;
 	R2UnityMetadata *meta = open_metadata (core, &buf);
@@ -851,18 +920,33 @@ static int cmd_classes(RCore *core, char mode) {
 		pj_end (pj);
 		r_cons_println (core->cons, pj_string (pj));
 		pj_free (pj);
-	} else if (mode == '*') {
-		r_cons_println (core->cons, "# r2 script generated by r2unity-c");
-		r_cons_printf (core->cons, "# Input file: %s\n", metadata_path && *metadata_path? metadata_path: "-");
-		print_native_result (core, &native_result);
-		if (has_ptrs) {
-			r_cons_println (core->cons, "r2unity-L");
+	} else if (mode == '*' || mode == 'A') {
+		ClassImport ctx = { 0 };
+		if (mode == 'A') {
+			if (has_ptrs && cmd_load_library (core)) {
+				status = 1;
+			} else {
+				class_import_init (&ctx, core);
+			}
+		} else {
+			r_cons_println (core->cons, "# r2 script generated by r2unity-c");
+			r_cons_printf (core->cons, "# Input file: %s\n", metadata_path && *metadata_path? metadata_path: "-");
+			print_native_result (core, &native_result);
+			if (has_ptrs) {
+				r_cons_println (core->cons, "r2unity-L");
+			} else {
+				r_cons_println (core->cons, "# Method addresses default to 0; run r2unity-D or set r2unity.library to recover native addresses.");
+			}
 		}
-		if (!has_ptrs) {
-			r_cons_println (core->cons, "# Method addresses default to 0; run r2unity-D or set r2unity.library to recover native addresses.");
+		for (size_t i = 0; !status && i < type_count; i++) {
+			if (mode == 'A' && r_cons_is_breaked (core->cons)) {
+				status = 1;
+				break;
+			}
+			emit_class_r2 (core, mode == 'A'? &ctx: NULL, meta, types, type_count, methods, method_count, fields, field_count, interfaces, interface_count, method_ptrs, has_ptrs, i);
 		}
-		for (size_t i = 0; i < type_count; i++) {
-			emit_class_r2 (core, meta, types, type_count, methods, method_count, fields, field_count, interfaces, interface_count, method_ptrs, has_ptrs, i);
+		if (ctx.existing) {
+			ht_pp_free (ctx.existing);
 		}
 	} else {
 		r_cons_printf (core->cons, "# classes from %s\n", metadata_path && *metadata_path? metadata_path: "-");
@@ -883,7 +967,7 @@ static int cmd_classes(RCore *core, char mode) {
 	R_FREE (methods);
 	R_FREE (types);
 	close_metadata (meta, buf);
-	return 0;
+	return status;
 }
 
 /* ---------- r2unity-s (methods) ---------- */
@@ -939,13 +1023,16 @@ static int cmd_symbols(RCore *core, char mode) {
 	ut64 applied = 0, listed = 0;
 	for (size_t j = 0; j < method_count; j++) {
 		Il2CppMethodDefinition *m = &methods[j];
+		ut64 addr = (has_ptrs && method_ptrs)? method_ptrs[j]: 0;
+		if (mode != 'j' && addr <= 0x1000) {
+			continue;
+		}
 		const Il2CppTypeDefinition *td = NULL;
 		size_t type_idx = 0;
 		if (m->declaringType >= 0 && (size_t)m->declaringType < type_count) {
 			type_idx = (size_t)m->declaringType;
 			td = &types[m->declaringType];
 		}
-		ut64 addr = (has_ptrs && method_ptrs)? method_ptrs[j]: 0;
 		const Il2CppImageDefinition *img = NULL;
 		int ii = r2unity_image_index_for_method (type2img, type_count, m);
 		if (ii >= 0 && (size_t)ii < img_count) {
@@ -957,8 +1044,6 @@ static int cmd_symbols(RCore *core, char mode) {
 		}
 		char *signature = r2unity_method_signature (meta, m, td, type_idx,
 			types, type_count, parameters, parameter_count, true);
-		char *return_type = r2unity_type_name_from_index (meta, types, type_count,
-			m->returnType, true);
 		char *imgname = img? r2unity_get_string (meta, img->nameIndex): NULL;
 		char flag_buf[1024];
 		if (imgname && *imgname) {
@@ -971,12 +1056,15 @@ static int cmd_symbols(RCore *core, char mode) {
 		char *attrs = method_attrs_str (m->flags);
 
 		if (mode == 'j') {
+			char *return_type = r2unity_type_name_from_index (meta, types, type_count,
+				m->returnType, true);
 			pj_o (pj);
 			pj_ks (pj, "name", fullname);
 			pj_kn (pj, "index", (ut64)j);
 			pj_hex (pj, "token", m->token, 8);
 			pj_string_or_null (pj, "signature", signature);
 			pj_string_or_null (pj, "return_type", return_type);
+			free (return_type);
 			pj_kb (pj, "static", (m->flags & 0x0010) != 0);
 			pj_ka (pj, "parameters");
 			for (size_t k = 0; k < m->parameterCount; k++) {
@@ -1010,44 +1098,39 @@ static int cmd_symbols(RCore *core, char mode) {
 			}
 			pj_end (pj);
 		} else if (mode == '*') {
-			if (addr > 0x1000) {
-				r_cons_printf (core->cons, "'@0x%" PFMT64x "'f %s\n", addr, flag_buf);
-				if (imgname && *imgname) {
-					r_cons_printf (core->cons, "'@0x%" PFMT64x "'CCu Method: [%s]%s%s %s\n", addr, imgname, *attrs? " ": "", attrs, signature? signature: fullname);
-				} else if (*attrs) {
-					r_cons_printf (core->cons, "'@0x%" PFMT64x "'CCu Method: %s %s\n", addr, attrs, signature? signature: fullname);
-				} else {
-					r_cons_printf (core->cons, "'@0x%" PFMT64x "'CCu Method: %s\n", addr, signature? signature: fullname);
-				}
-				listed++;
+			r_cons_printf (core->cons, "'@0x%" PFMT64x "'f %s\n", addr, flag_buf);
+			if (imgname && *imgname) {
+				r_cons_printf (core->cons, "'@0x%" PFMT64x "'CCu Method: [%s]%s%s %s\n", addr, imgname, *attrs? " ": "", attrs, signature? signature: fullname);
+			} else if (*attrs) {
+				r_cons_printf (core->cons, "'@0x%" PFMT64x "'CCu Method: %s %s\n", addr, attrs, signature? signature: fullname);
+			} else {
+				r_cons_printf (core->cons, "'@0x%" PFMT64x "'CCu Method: %s\n", addr, signature? signature: fullname);
 			}
+			listed++;
 		} else {
 			/* apply to r2 session */
-			if (addr > 0x1000) {
-				r_flag_set (core->flags, flag_buf, addr, 1);
-				char *comment = NULL;
-				if (imgname && *imgname) {
-					comment = r_str_newf ("Method: [%s]%s%s %s",
-						imgname,
-						*attrs? " ": "",
-						attrs,
-						signature? signature: fullname);
-				} else if (*attrs) {
-					comment = r_str_newf ("Method: %s %s", attrs, signature? signature: fullname);
-				} else {
-					comment = r_str_newf ("Method: %s", signature? signature: fullname);
-				}
-				if (comment) {
-					r_meta_set_string (core->anal, R_META_TYPE_COMMENT, addr, comment);
-					free (comment);
-				}
-				applied++;
+			r_flag_set (core->flags, flag_buf, addr, 1);
+			char *comment = NULL;
+			if (imgname && *imgname) {
+				comment = r_str_newf ("Method: [%s]%s%s %s",
+					imgname,
+					*attrs? " ": "",
+					attrs,
+					signature? signature: fullname);
+			} else if (*attrs) {
+				comment = r_str_newf ("Method: %s %s", attrs, signature? signature: fullname);
+			} else {
+				comment = r_str_newf ("Method: %s", signature? signature: fullname);
 			}
+			if (comment) {
+				r_meta_set_string (core->anal, R_META_TYPE_COMMENT, addr, comment);
+				free (comment);
+			}
+			applied++;
 		}
 
 		free (attrs);
 		free (imgname);
-		free (return_type);
 		free (signature);
 		free (fullname);
 	}
@@ -1427,7 +1510,7 @@ static int cmd_interop(RCore *core, bool reverse, char mode) {
 }
 
 static bool cmd_analyze(RCore *core, unsigned level) {
-	if (r_core_cmd0 (core, ".r2unity-c*") != 0) {
+	if (cmd_classes (core, 'A')) {
 		return false;
 	}
 	if (level >= 2 && (cmd_symbols (core, 0) || cmd_strings (core, '+')
