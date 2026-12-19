@@ -713,6 +713,13 @@ typedef struct {
 } ClassImport;
 
 static void class_import_init(ClassImport *ctx, RCore *core) {
+#ifndef R_BIN_ATTR_FIXED_VADDR
+	static bool warned;
+	if (!warned) {
+		R_LOG_WARN ("radare2 %s lacks fixed class addresses. Update radare2 and r2unity for accurate rebased imports", R2_VERSION);
+		warned = true;
+	}
+#endif
 	ctx->bf = r_bin_cur (core->bin);
 	if (!ctx->bf || !ctx->bf->bo || !ctx->bf->bo->classes || !ctx->bf->bo->classes_ht) {
 		return;
@@ -747,6 +754,101 @@ static void class_command(RCore *core, ClassImport *ctx, ut64 addr, const char *
 	}
 }
 
+static void class_fixed_addr(RBinAttr *attr) {
+#ifdef R_BIN_ATTR_REBASED_VADDR
+	attr->flags &= ~R_BIN_ATTR_REBASED_VADDR;
+#endif
+#ifdef R_BIN_ATTR_FIXED_VADDR
+	attr->flags |= R_BIN_ATTR_FIXED_VADDR;
+#else
+	(void)attr;
+#endif
+}
+
+// Match ic+ without parsing and seeking for every member. Leave names with
+// inheritance syntax and binaries without a class index to the command.
+static RBinClass *import_class(ClassImport *ctx, const char *name) {
+	if (!ctx || !ctx->existing || !name || strchr (name, ':')) {
+		return NULL;
+	}
+	RBinClass *klass = ht_pp_find (ctx->existing, name, NULL);
+	if (!klass) {
+		klass = r_bin_file_add_class (ctx->bf, name, NULL, 0);
+		if (!klass) {
+			return NULL;
+		}
+		klass->origin = R_BIN_CLASS_ORIGIN_USER;
+		klass->attr.lang = ctx->lang;
+		ht_pp_insert (ctx->existing, name, klass);
+	}
+	klass->addr = 0;
+	class_fixed_addr (&klass->attr);
+	return klass;
+}
+
+static void import_super(RCore *core, ClassImport *ctx, RBinClass *klass, const char *name, const char *parent) {
+	if (!klass || !parent || *parent == ':') {
+		class_command (core, ctx, 0, "ic+ %s:%s", name, parent);
+		return;
+	}
+	RListIter *iter;
+	RBinName *super;
+	r_list_foreach (klass->super, iter, super) {
+		if (r_str_eq (r_bin_name_tostring (super), parent)) {
+			return;
+		}
+	}
+	if (!klass->super) {
+		klass->super = r_list_newf ((RListFree)r_bin_name_free);
+	}
+	r_list_append (klass->super, r_bin_name_new (parent));
+}
+
+static void import_method(ClassImport *ctx, RBinClass *klass, const char *name, ut64 addr) {
+	RBinSymbol *method = RVecRBinSymbol_emplace_back (&klass->methods);
+	if (!method) {
+		return;
+	}
+	// The address cache can point into a vector that just moved.
+	if (ctx->bf->bo->addr2klassmethod) {
+		ht_up_free (ctx->bf->bo->addr2klassmethod);
+		ctx->bf->bo->addr2klassmethod = NULL;
+	}
+	memset (method, 0, sizeof (*method));
+	method->name = r_bin_name_new (name);
+	method->paddr = method->vaddr = addr;
+	class_fixed_addr (&method->attr);
+	method->attr.lang = ctx->lang;
+}
+
+static void import_field(ClassImport *ctx, RBinClass *klass, const char *name, const char *type) {
+	RBinField *field = NULL, *existing;
+	R_VEC_FOREACH (&klass->fields, existing) {
+		if (r_str_eq (r_bin_name_tostring (existing->name), name)) {
+			field = existing;
+			break;
+		}
+	}
+	if (!field) {
+		field = RVecRBinField_emplace_back (&klass->fields);
+		if (!field) {
+			return;
+		}
+		memset (field, 0, sizeof (*field));
+		field->name = r_bin_name_new (name);
+		class_fixed_addr (&field->attr);
+		field->attr.kind = R_BIN_FIELD_KIND_FIELD;
+		field->attr.lang = ctx->lang;
+	}
+	// A qualified type (including type_index.N) cannot be an ic+ attribute.
+	char *rest = strchr (type, '.') && !strpbrk (type, " =")
+		? strdup (type): r_bin_attr_update (&field->attr, type);
+	if (rest) {
+		r_bin_name_free (field->type);
+		field->type = r_bin_name_new_from (rest);
+	}
+}
+
 static void emit_class_r2(RCore *core, ClassImport *ctx,
 	R2UnityMetadata *meta,
 	const Il2CppTypeDefinition *types,
@@ -765,27 +867,20 @@ static void emit_class_r2(RCore *core, ClassImport *ctx,
 	char *name = r2unity_type_fullname (meta, td, type_index, R2U_NAME_FALLBACK_TYPE);
 	char *r2klass = r2_ic_name ("type", name, type_index, false);
 	char *base = type_name_from_index (meta, types, type_count, td->parentIndex, false);
-	if (ctx) {
-		// ic+ scans every class on a miss. Register new names in the bin index
-		// first, then let ic+ handle attributes, members and cache invalidation.
-		if (ctx->existing && r2klass && !strchr (r2klass, ':')
-				&& !ht_pp_find (ctx->existing, r2klass, NULL)
-				&& !ht_pp_find (ctx->bf->bo->classes_ht, r2klass, NULL)) {
-			RBinClass *klass = r_bin_file_add_class (ctx->bf, r2klass, NULL, 0);
-			if (klass) {
-				klass->origin = R_BIN_CLASS_ORIGIN_USER;
-				klass->attr.lang = ctx->lang;
-			}
+	RBinClass *klass = import_class (ctx, r2klass);
+	if (!ctx) {
+		if (base) {
+			r_cons_printf (core->cons, "# class %s : %s\n", name? name: r2klass, base);
+		} else {
+			r_cons_printf (core->cons, "# class %s\n", name? name: r2klass);
 		}
-	} else if (base) {
-		r_cons_printf (core->cons, "# class %s : %s\n", name? name: r2klass, base);
-	} else {
-		r_cons_printf (core->cons, "# class %s\n", name? name: r2klass);
 	}
-	class_command (core, ctx, 0, "ic+ %s", r2klass);
+	if (!klass) {
+		class_command (core, ctx, 0, "ic+ %s", r2klass);
+	}
 	if (base) {
 		char *r2base = r2_ic_name ("type", base, 0, false);
-		class_command (core, ctx, 0, "ic+ %s:%s", r2klass, r2base);
+		import_super (core, ctx, klass, r2klass, r2base);
 		free (r2base);
 	}
 	free (base);
@@ -794,13 +889,26 @@ static void emit_class_r2(RCore *core, ClassImport *ctx,
 			char *iname = type_name_from_index (meta, types, type_count, interfaces[td->interfacesStart + k], false);
 			if (iname) {
 				char *r2iface = r2_ic_name ("type", iname, 0, false);
-				class_command (core, ctx, 0, "ic+ %s:%s", r2klass, r2iface);
+				import_super (core, ctx, klass, r2klass, r2iface);
 				free (r2iface);
 			}
 			free (iname);
 		}
 	}
 
+	// The row suffix makes the incoming method names unique. Only members
+	// already present before this type was imported can collide.
+	bool has_methods = klass && !RVecRBinSymbol_empty (&klass->methods);
+	HtPP *previous = has_methods? ht_pp_new0 (): NULL;
+	if (previous) {
+		RBinSymbol *m;
+		R_VEC_FOREACH (&klass->methods, m) {
+			const char *key = r_bin_name_tostring2 (m->name, 'o');
+			if (key) {
+				ht_pp_insert (previous, key, klass);
+			}
+		}
+	}
 	int mstart = td->methodStart;
 	for (int k = 0; methods && k < td->method_count && mstart >= 0 && (size_t)(mstart + k) < method_count; k++) {
 		size_t mi = (size_t)(mstart + k);
@@ -808,7 +916,11 @@ static void emit_class_r2(RCore *core, ClassImport *ctx,
 		addr = addr > 0x1000? addr: 0;
 		const char *mname = r2unity_string_at (meta, methods[mi].nameIndex);
 		char *r2meth = r2_ic_name ("method", mname? mname: r_strf ("method.%zu", mi), mi, true);
-		class_command (core, ctx, addr, "ic+ %s.%s", r2klass, r2meth);
+		if (!klass || (has_methods && !previous)) {
+			class_command (core, ctx, addr, "ic+ %s.%s", r2klass, r2meth);
+		} else if (!previous || !ht_pp_find (previous, r2meth, NULL)) {
+			import_method (ctx, klass, r2meth, addr);
+		}
 		if (addr && ctx) {
 			char *flag = r_str_newf ("sym.unity.%s.%s", r2klass, r2meth);
 			if (flag) {
@@ -820,6 +932,9 @@ static void emit_class_r2(RCore *core, ClassImport *ctx,
 		}
 		free (r2meth);
 	}
+	if (previous) {
+		ht_pp_free (previous);
+	}
 
 	int fstart = td->fieldStart;
 	for (int k = 0; fields && k < td->field_count && fstart >= 0 && (size_t)(fstart + k) < field_count; k++) {
@@ -827,10 +942,11 @@ static void emit_class_r2(RCore *core, ClassImport *ctx,
 		const char *fname = r2unity_string_at (meta, fields[fi].nameIndex);
 		char *r2field = r2_ic_name ("field", fname? fname: r_strf ("field.%zu", fi), fi, false);
 		char *ftype = type_name_from_index (meta, types, type_count, fields[fi].typeIndex, true);
-		class_command (core, ctx, 0, "ic+ %s..%s %s",
-			r2klass,
-			r2field,
-			ftype? ftype: "unknown");
+		if (klass) {
+			import_field (ctx, klass, r2field, ftype? ftype: "unknown");
+		} else {
+			class_command (core, ctx, 0, "ic+ %s..%s %s", r2klass, r2field, ftype? ftype: "unknown");
+		}
 		free (ftype);
 		free (r2field);
 	}

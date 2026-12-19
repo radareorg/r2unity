@@ -20,21 +20,23 @@ def metadata(aliases=False):
     names = b"\0Demo.dll\0Demo\0Run\0Missing\0"
     result_type = 0x70000000 if aliases else -1
     if aliases:
-        names += b"System\0Object\0Duplicate\0"
+        names += b"System\0Object\0Duplicate\0Value\0"
     section(2, names)
     section(5, b"".join(struct.pack("<IiiIiiIHHHH", names.index(name), 0, result_type,
                                     0, -1, -1, token, 6, 0, 0, 0)
                         for name, token in [(b"Run", 0x06000001), (b"Missing", 0x06000002)]))
     types = []
 
-    def add_type(name, namespace, byval, parent=-1, method_count=0):
+    def add_type(name, namespace, byval, parent=-1, method_count=0, field_count=0):
         types.append(struct.pack("<IIiiiiiIiiiiiiii8HII", names.index(name + b"\0"),
                                  names.index(namespace + b"\0"), byval, -1, parent, -1, -1,
-                                 0, -1, 0 if method_count else -1, -1, -1, -1, -1, -1, -1,
-                                 method_count, 0, 0, 0, 0, 0, 0, 0, 0, 0x02000001 + len(types)))
+                                 0, 0 if field_count else -1, 0 if method_count else -1,
+                                 -1, -1, -1, -1, -1, -1,
+                                 method_count, 0, field_count, 0, 0, 0, 0, 0, 0, 0x02000001 + len(types)))
 
-    add_type(b"Demo", b"", 0, result_type, 2)
+    add_type(b"Demo", b"", 0, result_type, 2, 1 if aliases else 0)
     if aliases:
+        section(11, struct.pack("<IiI", names.index(b"Value"), result_type, 0x04000001))
         add_type(b"Object", b"System", result_type)
         add_type(b"Duplicate", b"System", result_type)
     section(19, b"".join(types))
@@ -141,6 +143,13 @@ def main():
         assert classes["classes"][0]["base"] == "object"
         assert [m["return_type"] for m in symbols["methods"]] == ["object", "object"]
         assert all(m["signature"].endswith("):object") for m in symbols["methods"])
+
+        # Merge a class with existing inheritance, a manually placed method,
+        # and a field whose type should be updated. Reimport must be idempotent.
+        setup = "s 0x1030;ic+ Demo:Manual;ic+ Demo.Run_0 private;ic+ Demo..Value int;"
+        expected, = run(setup + ".r2unity-c*;icj")
+        first, again = run(setup + "r2unity-A;icj;r2unity-A;icj")
+        assert expected == first == again
 
         # A name may start inside an identifier. An unterminated final name
         # must stop at the table boundary, even with nonzero bytes after it.
