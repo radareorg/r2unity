@@ -77,6 +77,8 @@ typedef struct {
 	int genericContainerIndexSize;
 	int parameterIndexSize;
 	HtUU *byval_rows;
+	size_t byval_count;
+	char **byval_names;
 } R2UnityMetadata;
 
 typedef struct {
@@ -274,6 +276,8 @@ R_API Il2CppTypeDefinition *r2unity_get_type_definitions(R2UnityMetadata *meta, 
 R_API Il2CppMethodDefinition *r2unity_get_method_definitions(R2UnityMetadata *meta, size_t *count);
 R_API Il2CppFieldDefinition *r2unity_get_field_definitions(R2UnityMetadata *meta, size_t *count);
 R_API Il2CppParameterDefinition *r2unity_get_parameter_definitions(R2UnityMetadata *meta, size_t *count);
+/* Returns the first row with this byvalTypeIndex, or type_count if absent. */
+R_API size_t r2unity_type_definition_index(R2UnityMetadata *meta, const Il2CppTypeDefinition *types, size_t type_count, int32_t type_index);
 R_API char *r2unity_type_name_from_index(R2UnityMetadata *meta, const Il2CppTypeDefinition *types, size_t type_count, int32_t type_index, bool fallback);
 R_API char *r2unity_method_signature(R2UnityMetadata *meta, const Il2CppMethodDefinition *method, const Il2CppTypeDefinition *owner, size_t owner_index, const Il2CppTypeDefinition *types, size_t type_count, const Il2CppParameterDefinition *parameters, size_t parameter_count, bool fallback);
 R_API int32_t *r2unity_get_type_index_table(R2UnityMetadata *meta, R2UMetadataSectionId id, size_t *count);

@@ -125,7 +125,7 @@ if build_plugins
   fs = import('fs')
   python = find_program('python3', required: false)
   if python.found()
-    test('r2unity-rebase', python, args: [files('test/test_rebase.py'), core_plugin])
+    test('r2unity-rebase', python, args: [files('test/test_rebase.py'), core_plugin, r2unity])
   endif
   if python.found() and fs.exists('test' / 'test_import.py')
     test('r2unity-class-import', python,

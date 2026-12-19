@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 
-def metadata():
+def metadata(aliases=False):
     data = bytearray(264)
     struct.pack_into("<II", data, 0, 0xFAB11BAF, 31)
 
@@ -18,14 +18,27 @@ def metadata():
         data.extend(contents)
 
     names = b"\0Demo.dll\0Demo\0Run\0Missing\0"
+    result_type = 0x70000000 if aliases else -1
+    if aliases:
+        names += b"System\0Object\0Duplicate\0"
     section(2, names)
-    section(5, b"".join(struct.pack("<IiiIiiIHHHH", names.index(name), 0, -1,
+    section(5, b"".join(struct.pack("<IiiIiiIHHHH", names.index(name), 0, result_type,
                                     0, -1, -1, token, 6, 0, 0, 0)
                         for name, token in [(b"Run", 0x06000001), (b"Missing", 0x06000002)]))
-    section(19, struct.pack("<IIiiiiiIiiiiiiii8HII", names.index(b"Demo\0"), 0,
-                            0, -1, -1, -1, -1, 0, -1, 0, -1, -1, -1, -1, -1, -1,
-                            2, 0, 0, 0, 0, 0, 0, 0, 0, 0x02000001))
-    section(20, struct.pack("<IiiIiIiIiI", 1, 0, 0, 1, -1, 0, -1, 0x20000001, -1, 0))
+    types = []
+
+    def add_type(name, namespace, byval, parent=-1, method_count=0):
+        types.append(struct.pack("<IIiiiiiIiiiiiiii8HII", names.index(name + b"\0"),
+                                 names.index(namespace + b"\0"), byval, -1, parent, -1, -1,
+                                 0, -1, 0 if method_count else -1, -1, -1, -1, -1, -1, -1,
+                                 method_count, 0, 0, 0, 0, 0, 0, 0, 0, 0x02000001 + len(types)))
+
+    add_type(b"Demo", b"", 0, result_type, 2)
+    if aliases:
+        add_type(b"Object", b"System", result_type)
+        add_type(b"Duplicate", b"System", result_type)
+    section(19, b"".join(types))
+    section(20, struct.pack("<IiiIiIiIiI", 1, 0, 0, len(types), -1, 0, -1, 0x20000001, -1, 0))
     return data
 
 
@@ -81,6 +94,7 @@ def main():
     ext = {"darwin": "dylib", "win32": "dll"}.get(sys.platform, "so")
     plugin = (Path(sys.argv[1]) if len(sys.argv) > 1 else
               root / "src/r2" / f"core_r2unity.{ext}").resolve()
+    cli = (Path(sys.argv[2]) if len(sys.argv) > 2 else root / "r2unity").resolve()
     with tempfile.TemporaryDirectory() as directory:
         (Path(directory) / "global-metadata.dat").write_bytes(metadata())
         (Path(directory) / "libil2cpp.so").write_bytes(library())
@@ -116,7 +130,18 @@ def main():
         assert [m["return_type"] for m in symbols["methods"]] == ["Demo", "type_index.1911"]
         assert any(c["offset"] == 0x1020 and "Demo.Run(this;):Demo" in c["name"]
                    for c in comments)
-        (Path(directory) / "global-metadata.dat").write_bytes(metadata())
+
+        # Both frontends must select the first duplicate row. The CLI keeps
+        # the full name while the plugin reuses the C# alias in signatures.
+        path = Path(directory) / "global-metadata.dat"
+        path.write_bytes(metadata(aliases=True))
+        listing = json.loads(subprocess.check_output([str(cli), "-c", "-j", str(path)], timeout=30))
+        assert [c["base"] for c in listing["classes"]] == ["System.Object", None, None]
+        classes, symbols = run("r2unity-cj;r2unity-sj")
+        assert classes["classes"][0]["base"] == "object"
+        assert [m["return_type"] for m in symbols["methods"]] == ["object", "object"]
+        assert all(m["signature"].endswith("):object") for m in symbols["methods"])
+        path.write_bytes(metadata())
 
         # Two bin objects can share an fd. Loading the first by name loses the second base.
         before, after = run("oba 0 0x77c26cd000;iSj;r2unity-A;iSj",

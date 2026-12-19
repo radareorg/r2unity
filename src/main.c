@@ -571,22 +571,11 @@ static bool emit_r2_method(R2UnityMetadata *meta,
 	return true;
 }
 
-static int type_definition_for_type_index(const Il2CppTypeDefinition *types, size_t type_count, int32_t type_index) {
-	if (type_index < 0) {
-		return -1;
-	}
-	for (size_t i = 0; i < type_count; i++) {
-		if (types[i].byvalTypeIndex == type_index) {
-			return (int)i;
-		}
-	}
-	return -1;
-}
-
 static char *type_name_from_index(R2UnityMetadata *meta, const Il2CppTypeDefinition *types, size_t type_count, int32_t type_index, bool fallback) {
-	int idx = type_definition_for_type_index (types, type_count, type_index);
-	if (idx >= 0) {
-		return r2unity_type_fullname (meta, &types[idx], (size_t)idx, R2U_NAME_FALLBACK_TYPE);
+	// CLI listings use fully qualified names, including for C# primitives.
+	size_t idx = r2unity_type_definition_index (meta, types, type_count, type_index);
+	if (idx < type_count) {
+		return r2unity_type_fullname (meta, &types[idx], idx, R2U_NAME_FALLBACK_TYPE);
 	}
 	if (fallback && type_index >= 0) {
 		return r_str_newf ("type_index.%d", type_index);

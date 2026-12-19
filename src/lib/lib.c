@@ -482,6 +482,12 @@ R_API void r2unity_free_metadata(R2UnityMetadata *meta) {
 	if (meta->byval_rows) {
 		ht_uu_free (meta->byval_rows);
 	}
+	if (meta->byval_names) {
+		for (size_t i = 0; i < meta->byval_count; i++) {
+			free (meta->byval_names[i]);
+		}
+		free (meta->byval_names);
+	}
 	R_FREE (meta);
 }
 
@@ -881,6 +887,9 @@ R_API Il2CppParameterDefinition *r2unity_get_parameter_definitions(R2UnityMetada
 }
 
 static const char *csharp_type_alias(const char *name) {
+	if (!r_str_startswith (name, "System.")) {
+		return NULL;
+	}
 	static const struct {
 		const char *fullname;
 		const char *alias;
@@ -931,19 +940,20 @@ static HtUU *index_byval_rows(const Il2CppTypeDefinition *types, size_t count) {
 	return rows;
 }
 
-static size_t byval_row(R2UnityMetadata *meta, const Il2CppTypeDefinition *types, size_t count, int32_t index) {
-	if (!types || index < 0 || !count) {
+R_API size_t r2unity_type_definition_index(R2UnityMetadata *meta, const Il2CppTypeDefinition *types, size_t count, int32_t index) {
+	if (!meta || !types || index < 0 || !count) {
 		return count;
 	}
-	if (count == r2unity_metadata_section_count (meta, R2U_SEC_TYPE_DEFINITIONS)) {
-		if (!meta->byval_rows) {
-			meta->byval_rows = index_byval_rows (types, count);
-		}
+	if (!meta->byval_rows && count == r2unity_metadata_section_count (meta, R2U_SEC_TYPE_DEFINITIONS)) {
+		meta->byval_rows = index_byval_rows (types, count);
 		if (meta->byval_rows) {
-			bool found;
-			ut64 row = ht_uu_find (meta->byval_rows, index, &found);
-			return found? row: count;
+			meta->byval_count = count;
 		}
+	}
+	if (meta->byval_rows && count == meta->byval_count) {
+		bool found;
+		ut64 row = ht_uu_find (meta->byval_rows, index, &found);
+		return found? row: count;
 	}
 	for (size_t i = 0; i < count; i++) {
 		if (types[i].byvalTypeIndex == index) {
@@ -955,15 +965,27 @@ static size_t byval_row(R2UnityMetadata *meta, const Il2CppTypeDefinition *types
 
 R_API char *r2unity_type_name_from_index(R2UnityMetadata *meta, const Il2CppTypeDefinition *types, size_t type_count, int32_t type_index, bool fallback) {
 	R_RETURN_VAL_IF_FAIL (meta, NULL);
-	size_t i = byval_row (meta, types, type_count, type_index);
+	size_t i = r2unity_type_definition_index (meta, types, type_count, type_index);
 	if (i >= type_count) {
 		return fallback? r_str_newf ("type_index.%d", type_index): NULL;
+	}
+	// Cache C# names by row, never by the potentially sparse type index.
+	// Each caller still owns its string. Partial tables bypass the cache.
+	if (!meta->byval_names && type_count == meta->byval_count) {
+		meta->byval_names = R_NEWS0 (char *, type_count);
+	}
+	char **names = type_count == meta->byval_count? meta->byval_names: NULL;
+	if (names && names[i]) {
+		return strdup (names[i]);
 	}
 	char *name = r2unity_type_fullname (meta, &types[i], i, R2U_NAME_FALLBACK_TYPE);
 	const char *alias = name? csharp_type_alias (name): NULL;
 	if (alias) {
 		free (name);
-		return strdup (alias);
+		name = strdup (alias);
+	}
+	if (name && names) {
+		names[i] = strdup (name);
 	}
 	return name;
 }
