@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 
-def metadata(aliases=False):
+def metadata(aliases=False, callbacks=False):
     data = bytearray(264)
     struct.pack_into("<II", data, 0, 0xFAB11BAF, 31)
 
@@ -21,26 +21,37 @@ def metadata(aliases=False):
     result_type = 0x70000000 if aliases else -1
     if aliases:
         names += b"System\0Object\0Duplicate\0Value\0"
+    methods = [(b"Run", 0, 0x06000001), (b"Missing", 0, 0x06000002)]
+    if callbacks:
+        names += b"MonoPInvokeCallbackAttribute\0UnmanagedCallersOnlyAttribute\0.ctor\0"
+        methods.extend([(b".ctor", 1, 0x06000004), (b".ctor", 2, 0x06000003)])
+        # Two callbacks and one malformed attribute. Only Run has a wrapper.
+        section(24, b"\x01" + struct.pack("<I", 2) + b"\x01" + struct.pack("<I", 3) + b"\x01")
+        section(25, b"".join(struct.pack("<II", 0x06000001 + i, 5 * i) for i in range(3)))
     section(2, names)
-    section(5, b"".join(struct.pack("<IiiIiiIHHHH", names.index(name), 0, result_type,
+    section(5, b"".join(struct.pack("<IiiIiiIHHHH", names.index(name), owner, result_type,
                                     0, -1, -1, token, 6, 0, 0, 0)
-                        for name, token in [(b"Run", 0x06000001), (b"Missing", 0x06000002)]))
+                        for name, owner, token in methods))
     types = []
 
-    def add_type(name, namespace, byval, parent=-1, method_count=0, field_count=0):
+    def add_type(name, namespace, byval, parent=-1, method_count=0, field_count=0, start=0):
         types.append(struct.pack("<IIiiiiiIiiiiiiii8HII", names.index(name + b"\0"),
                                  names.index(namespace + b"\0"), byval, -1, parent, -1, -1,
-                                 0, 0 if field_count else -1, 0 if method_count else -1,
+                                 0, 0 if field_count else -1, start if method_count else -1,
                                  -1, -1, -1, -1, -1, -1,
                                  method_count, 0, field_count, 0, 0, 0, 0, 0, 0, 0x02000001 + len(types)))
 
     add_type(b"Demo", b"", 0, result_type, 2, 1 if aliases else 0)
+    if callbacks:
+        add_type(b"MonoPInvokeCallbackAttribute", b"", 1, method_count=1, start=2)
+        add_type(b"UnmanagedCallersOnlyAttribute", b"", 2, method_count=1, start=3)
     if aliases:
         section(11, struct.pack("<IiI", names.index(b"Value"), result_type, 0x04000001))
         add_type(b"Object", b"System", result_type)
         add_type(b"Duplicate", b"System", result_type)
     section(19, b"".join(types))
-    section(20, struct.pack("<IiiIiIiIiI", 1, 0, 0, len(types), -1, 0, -1, 0x20000001, -1, 0))
+    section(20, struct.pack("<IiiIiIiIiI", 1, 0, 0, len(types), -1, 0, -1, 0x20000001,
+                            0 if callbacks else -1, 3 if callbacks else 0))
     return data
 
 
@@ -62,9 +73,11 @@ def library(image_base=0):
     struct.pack_into("<Q", data, 0x2000, 1)
     struct.pack_into("<Q", data, 0x2010, 1)
     struct.pack_into("<Q", data, 0x2048, 2)
+    struct.pack_into("<Q", data, 0x2070, 1)
+    struct.pack_into("<II", data, 0x2120, 0x06000001, 0)
     data[0x2080:0x2089] = b"Demo.dll\0"
     pointers = [(0x4008, 0x4100), (0x4018, 0x4020), (0x4020, 0x4040), (0x4040, 0x4080),
-                (0x4050, 0x4100), (0x4100, 0x1020)]
+                (0x4050, 0x4100), (0x4078, 0x4120), (0x4100, 0x1020)]
     relocs = []
     for site, target in pointers:
         if image_base:
@@ -202,6 +215,22 @@ def main():
             addresses = {flag["name"]: flag["addr"] for flag in flags}
             assert addresses["r2unity.table.reversePInvokeWrappers"] == base + 0x4100
             assert addresses["sym.r2unity.reversePInvokeWrappers.0"] == base + 0x1020
+
+            path.write_bytes(metadata(callbacks=True))
+            unresolved, resolved, comments = run(
+                f"r2unity-Rj;e r2unity.code_registration={base + 0x4000:#x};"
+                "r2unity-Rj;r2unity-AA;CCj", base)
+            assert all("wrapper_va" not in m for m in unresolved["reverse_pinvokes"])
+            by_method = {m["method"]: m for m in resolved["reverse_pinvokes"]}
+            assert set(by_method) == {"Demo.Run", "Demo.Missing"}
+            assert by_method["Demo.Run"]["attribute"] == "MonoPInvokeCallback"
+            assert by_method["Demo.Run"]["wrapper_va"] == base + 0x1020
+            assert by_method["Demo.Run"]["wrapper_index"] == 0
+            assert by_method["Demo.Missing"]["attribute"] == "UnmanagedCallersOnly"
+            assert "wrapper_va" not in by_method["Demo.Missing"]
+            assert any(c["offset"] == base + 0x1020 and "ReversePInvoke Demo.Run" in c["name"]
+                       for c in comments)
+            path.write_bytes(metadata())
 
 
 if __name__ == "__main__":

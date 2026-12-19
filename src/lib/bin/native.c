@@ -155,13 +155,20 @@ typedef struct {
 	size_t method_count;
 } R2UnityMethodTables;
 
-static bool method_tables_init(R2UnityMethodTables *tables, R2UnityMetadata *meta) {
+static bool method_tables_init(R2UnityMethodTables *tables, R2UnityMetadata *meta, bool load_methods) {
 	memset (tables, 0, sizeof (*tables));
 	tables->meta = meta;
 	tables->images = r2unity_get_images (meta, &tables->image_count);
 	tables->types = r2unity_get_type_definitions (meta, &tables->type_count);
+	if (!tables->images || !tables->image_count || !tables->types || !tables->type_count) {
+		return false;
+	}
+	if (!load_methods) {
+		tables->method_count = r2unity_metadata_section_count (meta, R2U_SEC_METHODS);
+		return tables->method_count > 0;
+	}
 	tables->methods = r2unity_get_method_definitions (meta, &tables->method_count);
-	return tables->images && tables->image_count && tables->types && tables->type_count && tables->methods && tables->method_count;
+	return tables->methods && tables->method_count;
 }
 
 static void method_tables_fini(R2UnityMethodTables *tables) {
@@ -202,7 +209,7 @@ static size_t image_method_count(R2UnityMethodTables *tables, size_t image_idx) 
 }
 
 static size_t copy_image_method_table(R2UnityNativeView *view, R2UnityMethodTables *tables, size_t image_idx, ut64 table_va, ut32 table_count, ut64 *out_ptrs) {
-	if (image_idx >= tables->image_count || !out_ptrs || !table_va) {
+	if (image_idx >= tables->image_count || !table_va) {
 		return 0;
 	}
 	const Il2CppImageDefinition *image = &tables->images[image_idx];
@@ -234,6 +241,10 @@ static size_t copy_image_method_table(R2UnityNativeView *view, R2UnityMethodTabl
 			}
 			ut64 addr = code_va_from_raw (view, raw);
 			if (addr) {
+				if (!out_ptrs) {
+					// Reverse imports only need to validate the module list.
+					return 1;
+				}
 				out_ptrs[mi] = addr;
 				copied++;
 			}
@@ -414,7 +425,7 @@ static size_t walk_codegen_modules(R2UnityNativeView *view, R2UnityMethodTables 
 	}
 	size_t exact_matches = 0;
 	size_t total = 0;
-	for (int pass = 0; pass < (require_names? 1: 2); pass++) {
+	for (int pass = 0; pass < (require_names? 1: 2) && !exact_matches; pass++) {
 		for (size_t i = 0; i < tables->image_count; i++) {
 			ut64 raw_module = 0;
 			if (!read_ptr_at (view, modules_va + (ut64)i * view->ptr_size, &raw_module)) {
@@ -439,7 +450,7 @@ static size_t walk_codegen_modules(R2UnityNativeView *view, R2UnityMethodTables 
 					continue;
 				}
 				exact_matches++;
-			} else if (image_idx >= 0 || exact_matches > 0 || require_names) {
+			} else if (image_idx >= 0) {
 				free (module_name);
 				continue;
 			} else {
@@ -475,7 +486,7 @@ static size_t copy_codegen_module_methods(R2UnityNativeView *view, R2UnityMethod
 
 static size_t copy_codegen_modules(R2UnityNativeView *view, R2UnityMethodTables *tables, ut64 modules_va, ut64 *out_ptrs, bool require_names) {
 	if (!out_ptrs) {
-		return 0;
+		return walk_codegen_modules (view, tables, modules_va, require_names, copy_codegen_module_methods, NULL);
 	}
 	ut64 *candidate = R_NEWS0 (ut64, tables->method_count);
 	if (!candidate) {
@@ -491,7 +502,7 @@ static size_t copy_codegen_modules(R2UnityNativeView *view, R2UnityMethodTables 
 
 static bool parse_codegen_modules(R2UnityMetadata *meta, R2UnityNativeView *view, ut64 code_registration_va, ut64 *out_ptrs, R2UnityNativeResult *result) {
 	R2UnityMethodTables tables;
-	if (!method_tables_init (&tables, meta)) {
+	if (!method_tables_init (&tables, meta, true)) {
 		method_tables_fini (&tables);
 		return false;
 	}
@@ -555,7 +566,7 @@ static bool parse_global_method_pointers(R2UnityMetadata *meta, R2UnityNativeVie
 	return false;
 }
 
-static bool parse_code_registration(R2UnityMetadata *meta, R2UnityNativeView *view, ut64 code_registration_va, R2UnityNativeSource source, R2UnityNativeResult *result) {
+static bool parse_code_registration(R2UnityMetadata *meta, R2UnityNativeView *view, ut64 code_registration_va, R2UnityNativeSource source, R2UnityNativeResult *result, bool wrappers_only) {
 	size_t method_count = (size_t)r2unity_metadata_section_count (meta, R2U_SEC_METHODS);
 	if (!method_count) {
 		return false;
@@ -565,11 +576,15 @@ static bool parse_code_registration(R2UnityMetadata *meta, R2UnityNativeView *vi
 		return false;
 	}
 	parse_code_registration_tables (meta, view, actual_code_va, result);
+	if (wrappers_only && (!result->tables[R2U_NATIVE_TABLE_REVERSE_PINVOKE_WRAPPERS].va
+			|| parse_codegen_modules (meta, view, actual_code_va, NULL, result))) {
+		return true;
+	}
 	ut64 *method_ptrs = R_NEWS0 (ut64, method_count);
 	if (!method_ptrs) {
 		return false;
 	}
-	bool ok = parse_codegen_modules (meta, view, actual_code_va, method_ptrs, result);
+	bool ok = !wrappers_only && parse_codegen_modules (meta, view, actual_code_va, method_ptrs, result);
 	if (!ok) {
 		ok = parse_global_method_pointers (meta, view, actual_code_va, method_ptrs, result);
 	}
@@ -586,28 +601,16 @@ static bool parse_code_registration(R2UnityMetadata *meta, R2UnityNativeView *vi
 	return true;
 }
 
-static bool symbol_matches(const char *name, const char *alias) {
-	if (!name || !alias) {
-		return false;
-	}
-	if (!strcmp (name, alias)) {
-		return true;
-	}
-	if (*name == '_' && !strcmp (name + 1, alias)) {
-		return true;
-	}
-	if (*alias == '_' && !strcmp (name, alias + 1)) {
-		return true;
-	}
-	return false;
-}
-
 static bool symbol_matches_any(const char *name, const char *const *names) {
 	if (!name || !names) {
 		return false;
 	}
+	// Both registration alias lists use undecorated names.
+	if (*name == '_') {
+		name++;
+	}
 	for (size_t i = 0; names[i]; i++) {
-		if (symbol_matches (name, names[i])) {
+		if (*name == *names[i] && !strcmp (name, names[i])) {
 			return true;
 		}
 	}
@@ -993,7 +996,7 @@ static bool sections_contain_data(const R2UnityNativeSection *sections, size_t s
 static bool scan_codegen_modules(R2UnityMetadata *meta, R2UnityNativeView *view, const R2UnityNativeSection *sections, size_t section_count, R2UnityNativeResult *result) {
 	R2UnityMethodTables tables;
 	ut64 *method_ptrs = NULL;
-	if (!method_tables_init (&tables, meta) || !sections || !section_count) {
+	if (!method_tables_init (&tables, meta, true) || !sections || !section_count) {
 		goto done;
 	}
 	if (tables.image_count > UT64_MAX / view->ptr_size) {
@@ -1095,25 +1098,17 @@ static bool scan_sections(R2UnityMetadata *meta, R2UnityNativeView *view, const 
 	return false;
 }
 
-static R2UnityNativeSource resolve_native_anchors(const R2UnityNativeOptions *options, RBinFile *bf, R2UnityNativeResult *result) {
+static R2UnityNativeSource resolve_code_registration(const R2UnityNativeOptions *options, RBinFile *bf, R2UnityNativeResult *result) {
 	ut64 code_registration_va = options? options->code_registration_va: 0;
-	ut64 metadata_registration_va = options? options->metadata_registration_va: 0;
 	R2UnityNativeSource source = R2U_NATIVE_SOURCE_OVERRIDE;
 	if (!code_registration_va) {
 		code_registration_va = resolve_override (options, code_registration_names);
-	}
-	if (!metadata_registration_va) {
-		metadata_registration_va = resolve_override (options, metadata_registration_names);
 	}
 	if (!code_registration_va && bf) {
 		code_registration_va = rbin_find_symbol (bf, code_registration_names);
 		source = R2U_NATIVE_SOURCE_SYMBOL;
 	}
-	if (!metadata_registration_va && bf) {
-		metadata_registration_va = rbin_find_symbol (bf, metadata_registration_names);
-	}
 	result->code_registration_va = code_registration_va;
-	result->metadata_registration_va = metadata_registration_va;
 	return source;
 }
 
@@ -1121,26 +1116,28 @@ static bool try_code_registration(R2UnityMetadata *meta, R2UnityNativeView *view
 	if ((options && options->force_heuristic) || !result->code_registration_va) {
 		return false;
 	}
-	return parse_code_registration (meta, view, result->code_registration_va, source, result);
+	return parse_code_registration (meta, view, result->code_registration_va, source, result, false);
 }
 
 bool r2unity_native_resolve(R2UnityMetadata *meta, R2UnityNativeView *view, RBinFile *bf, const R2UnityNativeOptions *options, R2UnityNativeResult *result) {
 	R_RETURN_VAL_IF_FAIL (meta && view && result, false);
 	memset (result, 0, sizeof (*result));
 	result->ptr_size = view->ptr_size;
-	R2UnityNativeSource source = resolve_native_anchors (options, bf, result);
+	R2UnityNativeSource source = resolve_code_registration (options, bf, result);
+	result->metadata_registration_va = options? options->metadata_registration_va: 0;
+	if (!result->metadata_registration_va) {
+		result->metadata_registration_va = resolve_override (options, metadata_registration_names);
+	}
+	if (!result->metadata_registration_va && bf) {
+		result->metadata_registration_va = rbin_find_symbol (bf, metadata_registration_names);
+	}
 	return try_code_registration (meta, view, options, result, source)
 		|| scan_codegen_modules (meta, view, view->sections, view->section_count, result)
 		|| scan_sections (meta, view, view->sections, view->section_count, result);
 }
 
-static R2UnityInterop *interop_by_image_token(R2UnityInterop *items, size_t count, int image_idx, ut32 token) {
-	for (size_t i = 0; items && i < count; i++) {
-		if (items[i].image_index == image_idx && items[i].token == token) {
-			return &items[i];
-		}
-	}
-	return NULL;
+static ut64 reverse_key(ut32 image_idx, ut32 token) {
+	return ((ut64)image_idx << 32) | token;
 }
 
 static ut64 codegen_reverse_pair_off(R2UnityNativeView *view) {
@@ -1150,8 +1147,7 @@ static ut64 codegen_reverse_pair_off(R2UnityNativeView *view) {
 
 typedef struct {
 	const R2UnityNativeTable *wrappers;
-	R2UnityInterop **items;
-	size_t *count;
+	HtUP *by_token;
 	ut64 reverse_off;
 	ut64 tuple_size;
 } R2UnityReverseCtx;
@@ -1178,6 +1174,10 @@ static size_t apply_reverse_codegen_module(R2UnityNativeView *view, R2UnityMetho
 			|| (ut64)raw_index >= ctx->wrappers->count) {
 			continue;
 		}
+		R2UnityInterop *it = ht_up_find (ctx->by_token, reverse_key (image_idx, token), NULL);
+		if (!it || it->wrapper_va) {
+			continue;
+		}
 		ut64 raw = 0;
 		if (!read_ptr_at (view, ctx->wrappers->va + (ut64)raw_index * view->ptr_size, &raw)) {
 			continue;
@@ -1186,40 +1186,41 @@ static size_t apply_reverse_codegen_module(R2UnityNativeView *view, R2UnityMetho
 		if (!wrapper_va) {
 			continue;
 		}
-		R2UnityInterop *it = interop_by_image_token (*ctx->items, *ctx->count, (int)image_idx, token);
-		if (it && !it->wrapper_va) {
-			it->wrapper_va = wrapper_va;
-			it->wrapper_index = raw_index;
-			applied++;
-		}
+		it->wrapper_va = wrapper_va;
+		it->wrapper_index = raw_index;
+		applied++;
 	}
 	return applied;
 }
 
-static size_t apply_reverse_codegen_modules(R2UnityMetadata *meta, R2UnityNativeView *view, const R2UnityNativeResult *result, R2UnityInterop **items, size_t *count) {
+static size_t apply_reverse_codegen_modules(R2UnityMetadata *meta, R2UnityNativeView *view, const R2UnityNativeResult *result, R2UnityInterop *items, size_t count) {
 	const R2UnityNativeTable *wrappers = &result->tables[R2U_NATIVE_TABLE_REVERSE_PINVOKE_WRAPPERS];
 	if (!result->code_gen_modules_va || !wrappers->va || !wrappers->count) {
 		return 0;
 	}
 	R2UnityMethodTables tables;
-	if (!method_tables_init (&tables, meta)) {
+	if (!method_tables_init (&tables, meta, false)) {
 		method_tables_fini (&tables);
 		return 0;
 	}
 	R2UnityReverseCtx ctx = {
 		.wrappers = wrappers,
-		.items = items,
-		.count = count,
+		.by_token = ht_up_new0 (),
 		.reverse_off = codegen_reverse_pair_off (view),
 		.tuple_size = view->ptr_size == 8? 24: 16
 	};
+	if (!ctx.by_token) {
+		method_tables_fini (&tables);
+		return 0;
+	}
+	for (size_t i = 0; i < count; i++) {
+		// Tokens are local to the image. Keep the first match as before.
+		ht_up_insert (ctx.by_token, reverse_key (items[i].image_index, items[i].token), &items[i]);
+	}
 	size_t applied = walk_codegen_modules (view, &tables, result->code_gen_modules_va, false, apply_reverse_codegen_module, &ctx);
+	ht_up_free (ctx.by_token);
 	method_tables_fini (&tables);
 	return applied;
-}
-
-static void enrich_reverse_pinvokes_native_view(R2UnityMetadata *meta, R2UnityNativeView *view, const R2UnityNativeResult *result, R2UnityInterop **items, size_t *count) {
-	apply_reverse_codegen_modules (meta, view, result, items, count);
 }
 
 R_API const char *r2unity_native_source_name(R2UnityNativeSource source) {
@@ -1273,14 +1274,30 @@ R_API bool r2unity_enrich_reverse_pinvokes_native_rbin(R2UnityMetadata *meta, RB
 	if (!bf) {
 		bf = r_bin_cur (bin);
 	}
+	if (!bf || !bf->bo || !bf->buf) {
+		return false;
+	}
+	// Only CodeRegistration supplies a wrapper table. Scanning sections
+	// for ordinary method pointers cannot add any reverse P/Invoke data.
+	if (!*items || !*count || (options && options->force_heuristic)) {
+		return true;
+	}
+	R2UnityNativeResult result = { 0 };
+	R2UnityNativeSource source = resolve_code_registration (options, bf, &result);
+	if (!result.code_registration_va) {
+		return true;
+	}
 	R2UnityRBinNative rn;
 	if (!rbin_native_init (&rn, bin, bf)) {
 		return false;
 	}
-	R2UnityNativeResult result = { 0 };
-	bool ok = r2unity_native_resolve (meta, &rn.view, bf, options, &result);
+	bool ok = parse_code_registration (meta, &rn.view, result.code_registration_va, source, &result, true);
+	if (!ok && result.tables[R2U_NATIVE_TABLE_REVERSE_PINVOKE_WRAPPERS].va) {
+		// The wrapper table may be valid even when the module list is elsewhere.
+		ok = scan_codegen_modules (meta, &rn.view, rn.sections, rn.section_count, &result);
+	}
 	if (ok) {
-		enrich_reverse_pinvokes_native_view (meta, &rn.view, &result, items, count);
+		apply_reverse_codegen_modules (meta, &rn.view, &result, *items, *count);
 	}
 	r2unity_native_result_fini (&result);
 	rbin_native_fini (&rn);
@@ -1318,6 +1335,9 @@ R_API bool r2unity_find_method_pointers(R2UnityMetadata *meta, const char *path,
 
 R_API bool r2unity_enrich_reverse_pinvokes_native(R2UnityMetadata *meta, const char *path, const R2UnityNativeOptions *options, R2UnityInterop **items, size_t *count) {
 	R_RETURN_VAL_IF_FAIL (meta && path && items && count, false);
+	if (!*items || !*count || (options && options->force_heuristic)) {
+		return true;
+	}
 	RBin *bin = r_bin_new ();
 	bool ok = false;
 	if (bin) {

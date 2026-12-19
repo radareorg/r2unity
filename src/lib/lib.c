@@ -1333,51 +1333,22 @@ R_API R2UnityInterop *r2unity_enumerate_pinvokes(R2UnityMetadata *meta, size_t *
 	return out;
 }
 
-/* v29+ attribute data range: { uint32 token, uint32 startOffset }. The end of
- * an entry's BLOB is the next entry's startOffset, or attributeDataSize for
- * the last entry. See doc/pinvoke.md §4.1 and Il2CppDumper Metadata.cs:131. */
-typedef struct {
-	uint32_t token;
-	uint32_t start_offset;
-} R2UAttrRange;
-
-static R2UAttrRange *load_attribute_ranges(R2UnityMetadata *meta, size_t *count, ut64 *out_data_off, ut64 *out_data_size) {
-	*count = 0;
-	*out_data_off = 0;
-	*out_data_size = 0;
-	if (meta->version < 29) {
+// The CLI and core plugin have the whole metadata file in memory. Keep
+// bounded reads for other RBuffer backends without copying the entire file.
+static const ut8 *attribute_bytes(RBuffer *buf, ut64 offset, size_t size, ut8 **copy) {
+	ut64 len = r_buf_size (buf);
+	if (offset > len || size > len - offset) {
 		return NULL;
 	}
-	Il2CppMetadataSection data = meta->sections[R2U_SEC_ATTRIBUTE_DATA];
-	Il2CppMetadataSection range = meta->sections[R2U_SEC_ATTRIBUTE_DATA_RANGES];
-	ut64 range_size = range.size;
-	if (!range_size || (range_size % 8) != 0) {
+	if (buf->type == R_BUFFER_BYTES) {
+		return buf->rb_bytes->buf + offset;
+	}
+	*copy = malloc (size);
+	if (!*copy || r_buf_read_at (buf, offset, *copy, size) != (st64)size) {
+		R_FREE (*copy);
 		return NULL;
 	}
-	size_t n = range_size / 8;
-	R2UAttrRange *ranges = R_NEWS (R2UAttrRange, n);
-	if (!ranges) {
-		return NULL;
-	}
-	ut8 *buf = R_NEWS (ut8, range_size);
-	if (!buf) {
-		R_FREE (ranges);
-		return NULL;
-	}
-	if (r_buf_read_at (meta->buf, range.offset, buf, range_size) != (st64)range_size) {
-		R_FREE (buf);
-		R_FREE (ranges);
-		return NULL;
-	}
-	for (size_t i = 0; i < n; i++) {
-		ranges[i].token = r_read_le32 (buf + i * 8 + 0);
-		ranges[i].start_offset = r_read_le32 (buf + i * 8 + 4);
-	}
-	R_FREE (buf);
-	*count = n;
-	*out_data_off = data.offset;
-	*out_data_size = data.size;
-	return ranges;
+	return *copy;
 }
 
 /* ECMA-335 §II.23.2 compressed uint32. Returns 0 on malformed input. */
@@ -1406,62 +1377,38 @@ static uint32_t read_compressed_uint(const ut8 *buf, size_t bufsize, size_t *pos
 	return v;
 }
 
-/* For attribute entry at `range_idx` (v29+), read the ctor method indices
- *(first 4 bytes after count header) and check if any ctor's declaring type
- * matches the target attribute type name.
- *
- * Returns the matched attribute kind (R2U_INTEROP_REVERSE_PINVOKE or
- * R2U_INTEROP_UNMANAGED_ONLY), or 0 if no match. */
-static uint8_t attribute_range_interop_kind(
-	R2UnityMetadata *meta,
-	const R2UAttrRange *ranges,
-	size_t nranges,
-	size_t range_idx,
-	ut64 attr_data_off,
-	ut64 attr_data_size,
-	const Il2CppMethodDefinition *methods,
-	size_t nmethods,
-	const Il2CppTypeDefinition *types,
-	size_t ntypes) {
-	if (range_idx >= nranges) {
+// v29+ ranges hold a token and a byte offset. The next offset (or the
+// end of the data section) bounds the count and constructor indices.
+static uint8_t attribute_range_interop_kind(const InteropCtx *c, const ut8 *range, bool last) {
+	Il2CppMetadataSection data = c->meta->sections[R2U_SEC_ATTRIBUTE_DATA];
+	ut32 start = r_read_le32 (range + 4);
+	ut32 end = last? data.size: r_read_le32 (range + 12);
+	if (end <= start || end > data.size || end - start > 0x10000) {
 		return 0;
 	}
-	ut64 blob_start = ranges[range_idx].start_offset;
-	ut64 blob_end = (range_idx + 1 < nranges)
-		? ranges[range_idx + 1].start_offset
-		: attr_data_size;
-	if (blob_end <= blob_start || blob_end > attr_data_size) {
-		return 0;
-	}
-	ut64 blob_len = blob_end - blob_start;
-	if (blob_len > 0x10000) {
-		return 0;
-	}
-	ut8 *blob = R_NEWS (ut8, (size_t)blob_len);
+	size_t blob_len = end - start;
+	ut8 *copy = NULL;
+	const ut8 *blob = attribute_bytes (c->meta->buf, (ut64)data.offset + start, blob_len, &copy);
 	if (!blob) {
-		return 0;
-	}
-	if (r_buf_read_at (meta->buf, attr_data_off + blob_start, blob, blob_len) != (st64)blob_len) {
-		R_FREE (blob);
 		return 0;
 	}
 	size_t pos = 0;
 	uint32_t n_attrs = read_compressed_uint (blob, blob_len, &pos);
 	if (n_attrs == 0 || (ut64)pos + (ut64)n_attrs * 4 > blob_len) {
-		R_FREE (blob);
+		free (copy);
 		return 0;
 	}
 	uint8_t kind = 0;
 	for (uint32_t i = 0; i < n_attrs; i++) {
 		uint32_t ctor_idx = r_read_le32 (blob + pos + i * 4);
-		if (ctor_idx >= nmethods) {
+		if (ctor_idx >= c->method_count) {
 			continue;
 		}
-		int32_t declaring = methods[ctor_idx].declaringType;
-		if (declaring < 0 || (size_t)declaring >= ntypes) {
+		int32_t declaring = c->methods[ctor_idx].declaringType;
+		if (declaring < 0 || (size_t)declaring >= c->type_count) {
 			continue;
 		}
-		const char *name = r2unity_string_at (meta, types[declaring].nameIndex);
+		const char *name = r2unity_string_at (c->meta, c->types[declaring].nameIndex);
 		if (!name) {
 			continue;
 		}
@@ -1474,7 +1421,7 @@ static uint8_t attribute_range_interop_kind(
 			break;
 		}
 	}
-	R_FREE (blob);
+	free (copy);
 	return kind;
 }
 
@@ -1526,7 +1473,13 @@ static bool tokindex_build(TokIndex *t, const InteropCtx *c) {
 		t->map[pos].idx = (int32_t)j;
 	}
 	for (size_t ii = 0; ii < c->image_count; ii++) {
-		qsort (t->map + t->start[ii], (size_t)t->count[ii], sizeof (R2UTokIdx), cmp_tokidx);
+		R2UTokIdx *rows = t->map + t->start[ii];
+		for (int32_t j = 1; j < t->count[ii]; j++) {
+			if (rows[j - 1].token > rows[j].token) {
+				qsort (rows, t->count[ii], sizeof (*rows), cmp_tokidx);
+				break;
+			}
+		}
 	}
 	return true;
 }
@@ -1557,21 +1510,23 @@ R_API R2UnityInterop *r2unity_enumerate_reverse_pinvokes(R2UnityMetadata *meta, 
 		/* Pre-v29: attribute args live in native generator stubs; see doc/pinvoke.md §4.2. */
 		return NULL;
 	}
-	InteropCtx c;
-	if (!interop_ctx_init (&c, meta)) {
-		interop_ctx_fini (&c);
+	Il2CppMetadataSection range = meta->sections[R2U_SEC_ATTRIBUTE_DATA_RANGES];
+	if (!range.size || range.size % 8 || !meta->sections[R2U_SEC_ATTRIBUTE_DATA].size) {
 		return NULL;
 	}
-	ut64 attr_data_off = 0, attr_data_size = 0;
-	size_t nranges = 0;
-	R2UAttrRange *ranges = load_attribute_ranges (meta, &nranges, &attr_data_off, &attr_data_size);
+	size_t nranges = range.size / 8;
+	ut8 *copy = NULL;
+	const ut8 *ranges = attribute_bytes (meta->buf, range.offset, range.size, &copy);
+	if (!ranges) {
+		return NULL;
+	}
+	InteropCtx c;
 	TokIndex tok = {0};
 	R2UnityInterop *out = NULL;
 	size_t n = 0;
-	if (!ranges || !nranges) {
+	if (!interop_ctx_init (&c, meta)) {
 		goto done;
 	}
-	tokindex_build (&tok, &c);
 
 	size_t cap = 32;
 	out = R_NEWS0 (R2UnityInterop, cap);
@@ -1579,19 +1534,25 @@ R_API R2UnityInterop *r2unity_enumerate_reverse_pinvokes(R2UnityMetadata *meta, 
 		goto done;
 	}
 	for (size_t ii = 0; ii < c.image_count; ii++) {
-		int32_t r_start = c.images[ii].customAttributeStart;
-		int32_t r_end = r_start + (int32_t)c.images[ii].customAttributeCount;
-		if (r_start < 0 || r_end < 0 || (size_t)r_end > nranges) {
+		size_t start = c.images[ii].customAttributeStart;
+		size_t length = c.images[ii].customAttributeCount;
+		if (start > nranges || length > nranges - start) {
 			continue;
 		}
-		for (int32_t ri = r_start; ri < r_end; ri++) {
-			uint32_t token = ranges[ri].token;
+		for (size_t ri = start; ri < start + length; ri++) {
+			const ut8 *row = ranges + 8 * ri;
+			uint32_t token = r_read_le32 (row);
 			if ((token >> 24) != 0x06) {
 				continue;
 			}
-			uint8_t kind = attribute_range_interop_kind (meta, ranges, nranges, (size_t)ri, attr_data_off, attr_data_size, c.methods, c.method_count, c.types, c.type_count);
+			uint8_t kind = attribute_range_interop_kind (&c, row, ri + 1 == nranges);
 			if (!kind) {
 				continue;
+			}
+			// Most attributes are unrelated to reverse P/Invoke. Build the
+			// per-image index only once a callback actually needs it.
+			if (!tok.map && !tokindex_build (&tok, &c)) {
+				goto done;
 			}
 			int32_t mi = tokindex_lookup (&tok, ii, token);
 			if (mi < 0) {
@@ -1610,11 +1571,11 @@ R_API R2UnityInterop *r2unity_enumerate_reverse_pinvokes(R2UnityMetadata *meta, 
 			interop_fill (&out[n++], &c, mi, kind);
 		}
 	}
+done:
 	if (!n) {
 		R_FREE (out);
 	}
-done:
-	R_FREE (ranges);
+	free (copy);
 	tokindex_free (&tok);
 	interop_ctx_fini (&c);
 	*count = n;
