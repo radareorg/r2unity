@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 
-def metadata(aliases=False, callbacks=False, assembly=b"Demo.dll"):
+def metadata(aliases=False, callbacks=False, assembly=b"Demo.dll", shared=False):
     data = bytearray(264)
     struct.pack_into("<II", data, 0, 0xFAB11BAF, 31)
 
@@ -22,6 +22,9 @@ def metadata(aliases=False, callbacks=False, assembly=b"Demo.dll"):
     if aliases:
         names += b"System\0Object\0Duplicate\0Value\0"
     methods = [(b"Run", 0, 0x06000001), (b"Missing", 0, 0x06000002)]
+    if shared:
+        names += b"Other\0"
+        methods[1] = (b"Missing", 1, 0x06000002)
     if callbacks:
         names += b"MonoPInvokeCallbackAttribute\0UnmanagedCallersOnlyAttribute\0.ctor\0"
         methods.extend([(b".ctor", 1, 0x06000004), (b".ctor", 2, 0x06000003)])
@@ -41,7 +44,9 @@ def metadata(aliases=False, callbacks=False, assembly=b"Demo.dll"):
                                  -1, -1, -1, -1, -1, -1,
                                  method_count, 0, field_count, 0, 0, 0, 0, 0, 0, 0x02000001 + len(types)))
 
-    add_type(b"Demo", b"", 0, result_type, 2, 1 if aliases else 0)
+    add_type(b"Demo", b"", 0, result_type, 1 if shared else 2, 1 if aliases else 0)
+    if shared:
+        add_type(b"Other", b"", 1, method_count=1, start=1)
     if callbacks:
         add_type(b"MonoPInvokeCallbackAttribute", b"", 1, method_count=1, start=2)
         add_type(b"UnmanagedCallersOnlyAttribute", b"", 2, method_count=1, start=3)
@@ -55,7 +60,7 @@ def metadata(aliases=False, callbacks=False, assembly=b"Demo.dll"):
     return data
 
 
-def library(image_base=0, assembly=b"Demo.dll"):
+def library(image_base=0, assembly=b"Demo.dll", shared=False):
     data = bytearray(0x3000)
     struct.pack_into("<16sHHIQQQIHHHHHH", data, 0, b"\x7fELF\2\1\1", 3, 183, 1,
                      image_base + 0x1020, 64, 0x2800, 0, 64, 56, 2, 64, 7, 1)
@@ -78,6 +83,8 @@ def library(image_base=0, assembly=b"Demo.dll"):
     data[0x2080:0x2081 + len(assembly)] = assembly + b"\0"
     pointers = [(0x4008, 0x4100), (0x4018, 0x4020), (0x4020, 0x4040), (0x4040, 0x4080),
                 (0x4050, 0x4100), (0x4078, 0x4120), (0x4100, 0x1020)]
+    if shared:
+        pointers.append((0x4108, 0x1020))
     relocs = []
     for site, target in pointers:
         if image_base:
@@ -127,6 +134,7 @@ def main():
         assert len(bins) == 1, bins
 
         if "afio" in subprocess.check_output([r2, "-NNqc", "afi?", "malloc://16"], text=True):
+            ownership = "afim" in subprocess.check_output([r2, "-NNqc", "afi?", "malloc://16"], text=True)
             for assembly, tag in [(b"Assembly-CSharp.dll", "app"), (b"System.Core.dll", "sys"),
                                   (b"Newtonsoft.Json.dll", "lib"), (b"Demo.dll", "unk")]:
                 (Path(directory) / "global-metadata.dat").write_bytes(metadata(assembly=assembly))
@@ -134,9 +142,18 @@ def main():
                 first, second = run("s 0x11020;af;r2unity-A;afij;afio rt;r2unity-s;afij", 0x10000)
                 assert first[0].get("origin", "unk") == tag, (assembly, first)
                 assert second[0]["origin"] == "rt"
-                if "afim" in subprocess.check_output([r2, "-NNqc", "afi?", "malloc://16"], text=True):
+                if ownership:
                     for row in (first[0], second[0]):
                         assert row["module"] == assembly.decode() and row["object"] == "Demo", row
+
+            if ownership:
+                (Path(directory) / "global-metadata.dat").write_bytes(metadata(shared=True))
+                (Path(directory) / "libil2cpp.so").write_bytes(library(shared=True))
+                first, second = run("s 0x1020;af;r2unity-A;afij;afim manual;afic Type;r2unity-s;afij")
+                assert first[0]["module"] == "Demo.dll" and "object" not in first[0], first
+                assert second[0]["module"] == "manual" and second[0]["object"] == "Type", second
+                (Path(directory) / "global-metadata.dat").write_bytes(metadata())
+                (Path(directory) / "libil2cpp.so").write_bytes(library())
 
         # A direct import must preserve existing members and the current seek.
         setup = "s 0x1030;ic+ Demo..Existing int;"

@@ -240,6 +240,21 @@ static void native_flag(RCore *core, bool print, const char *name, ut64 addr, ut
 	}
 }
 
+typedef struct {
+	ut8 origin;
+	const char *module;
+	const char *object;
+} MethodOwner;
+
+typedef struct {
+	HtUP *by_addr;
+	MethodOwner *types;
+	MethodOwner *images;
+#if R2_ABIVERSION >= 212
+	MethodOwner categories[R_ANAL_FCN_ORIGIN_RT + 1];
+#endif
+} MethodOwners;
+
 #if R2_ABIVERSION >= 212
 static ut8 assembly_origin(const char *image) {
 	if (R_STR_ISNOTEMPTY (image) && r_str_endswith (image, ".dll")) {
@@ -260,17 +275,7 @@ static ut8 assembly_origin(const char *image) {
 }
 
 // An IL2CPP body can back multiple methods. Keep conflicts until the end of the import.
-typedef struct {
-	ut8 origin;
-	const char *module;
-	const char *object;
-} MethodOwner;
-
-static void owner_free(HtUPKv *kv) {
-	free (kv->value);
-}
-
-static void collect_origins(RCore *core, const Il2CppTypeDefinition *types, HtUP *origins, R2UnityMetadata *meta, const ut64 *ptrs, const Il2CppMethodDefinition *methods, size_t count, size_t type_count, const int *type2img, const Il2CppImageDefinition *images, size_t nimages) {
+static void collect_origins(RCore *core, const Il2CppTypeDefinition *types, MethodOwners *origins, R2UnityMetadata *meta, const ut64 *ptrs, const Il2CppMethodDefinition *methods, size_t count, size_t type_count, const int *type2img, const Il2CppImageDefinition *images, size_t nimages) {
 	if (!origins || !ptrs || !methods || !type2img || !images || !nimages) {
 		return;
 	}
@@ -280,6 +285,12 @@ static void collect_origins(RCore *core, const Il2CppTypeDefinition *types, HtUP
 		free (assemblies);
 		free (owners);
 		return;
+	}
+	origins->by_addr = ht_up_new0 ();
+	origins->types = owners;
+	origins->images = assemblies;
+	for (size_t i = 0; i < R_ARRAY_SIZE (origins->categories); i++) {
+		origins->categories[i].origin = i;
 	}
 	for (size_t i = 0; i < nimages; i++) {
 		const char *name = r2unity_string_at (meta, images[i].nameIndex);
@@ -305,38 +316,28 @@ static void collect_origins(RCore *core, const Il2CppTypeDefinition *types, HtUP
 			continue;
 		}
 		const size_t type = methods[i].declaringType;
-		MethodOwner next = type < type_count? owners[type]: (MethodOwner){ 0 };
-		MethodOwner *owner = ht_up_find (origins, addr, NULL);
-		if (!owner) {
-			owner = R_NEW (MethodOwner);
-			*owner = next;
-			if (!ht_up_insert (origins, addr, owner)) {
-				free (owner);
-			}
-		} else {
-			if (owner->origin != next.origin) {
-				owner->origin = 0;
-			}
-			if (owner->module != next.module) {
-				owner->module = NULL;
-			}
-			if (!owner->module || owner->object != next.object) {
-				owner->object = NULL;
+		MethodOwner *next = type < type_count? &owners[type]: &origins->categories[0];
+		MethodOwner *prev = ht_up_find (origins->by_addr, addr, NULL);
+		if (prev && prev != next) {
+			// Share immutable type, image or category rows across method addresses.
+			if (!next->module || prev->module != next->module) {
+				next = &origins->categories[prev->origin == next->origin? next->origin: 0];
+			} else if (prev->object != next->object) {
+				next = &assemblies[type2img[type]];
 			}
 		}
+		ht_up_update (origins->by_addr, addr, next);
 	}
-	free (owners);
-	free (assemblies);
 }
 #endif
 
-static void finish_origins(RCore *core, HtUP *origins) {
+static void finish_origins(RCore *core, MethodOwners *origins) {
 #if R2_ABIVERSION >= 212
-	if (origins) {
+	if (origins->by_addr) {
 		RListIter *it;
 		RAnalFunction *fcn;
 		r_list_foreach (core->anal->fcns, it, fcn) {
-			MethodOwner *owner = ht_up_find (origins, fcn->addr, NULL);
+			MethodOwner *owner = ht_up_find (origins->by_addr, fcn->addr, NULL);
 			if (!owner) {
 				continue;
 			}
@@ -349,7 +350,9 @@ static void finish_origins(RCore *core, HtUP *origins) {
 			}
 #endif
 		}
-		ht_up_free (origins);
+		ht_up_free (origins->by_addr);
+		free (origins->types);
+		free (origins->images);
 	}
 #else
 	(void)core;
@@ -1085,7 +1088,7 @@ static void emit_class_r2(RCore *core, ClassImport *ctx,
 	free (name);
 }
 
-static int cmd_classes(RCore *core, char mode, HtUP **origins) {
+static int cmd_classes(RCore *core, char mode, MethodOwners *origins) {
 #if R2_ABIVERSION < 212
 	(void)origins;
 #endif
@@ -1158,8 +1161,7 @@ static int cmd_classes(RCore *core, char mode, HtUP **origins) {
 					size_t n = 0;
 					Il2CppImageDefinition *images = r2unity_get_images (meta, &n);
 					int *map = r2unity_build_type_image_map (images, n, type_count);
-					*origins = ht_up_new (NULL, owner_free, NULL);
-					collect_origins (core, types, *origins, meta, method_ptrs, methods, method_count, type_count, map, images, n);
+					collect_origins (core, types, origins, meta, method_ptrs, methods, method_count, type_count, map, images, n);
 					free (map);
 					free (images);
 				}
@@ -1208,7 +1210,7 @@ static int cmd_classes(RCore *core, char mode, HtUP **origins) {
 }
 
 /* ---------- r2unity-s (methods) ---------- */
-static int cmd_symbols(RCore *core, char mode, HtUP **origins) {
+static int cmd_symbols(RCore *core, char mode, MethodOwners *origins) {
 #if R2_ABIVERSION < 212
 	(void)origins;
 #endif
@@ -1262,8 +1264,7 @@ static int cmd_symbols(RCore *core, char mode, HtUP **origins) {
 	}
 #if R2_ABIVERSION >= 212
 	if (origins && has_ptrs) {
-		*origins = ht_up_new (NULL, owner_free, NULL);
-		collect_origins (core, types, *origins, meta, method_ptrs, methods, method_count, type_count, type2img, images, img_count);
+		collect_origins (core, types, origins, meta, method_ptrs, methods, method_count, type_count, type2img, images, img_count);
 	}
 #endif
 	ut64 applied = 0, listed = 0;
@@ -1747,7 +1748,7 @@ static int cmd_interop(RCore *core, bool reverse, char mode) {
 }
 
 static bool cmd_analyze(RCore *core, unsigned level) {
-	HtUP *origins = NULL;
+	MethodOwners origins = { 0 };
 	bool ok = !cmd_classes (core, 'A', level == 1? &origins: NULL);
 	if (ok && level >= 2) {
 		ok = !cmd_symbols (core, 0, &origins) && !cmd_strings (core, '+') &&
@@ -1759,7 +1760,7 @@ static bool cmd_analyze(RCore *core, unsigned level) {
 	if (ok && level >= 4) {
 		ok = !r_core_cmd0 (core, "aaa");
 	}
-	finish_origins (core, origins);
+	finish_origins (core, &origins);
 	return ok;
 }
 
@@ -1837,9 +1838,9 @@ static bool r2unity_call(RCorePluginSession *cps, const char *input) {
 	case 'i':
 		return cmd_info (core, mode == 'j') == 0;
 	case 's': {
-		HtUP *origins = NULL;
+		MethodOwners origins = { 0 };
 		bool ok = !cmd_symbols (core, mode, mode? NULL: &origins);
-		finish_origins (core, origins);
+		finish_origins (core, &origins);
 		return ok;
 	}
 	case 'z':
