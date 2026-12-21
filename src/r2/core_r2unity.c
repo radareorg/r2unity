@@ -260,47 +260,96 @@ static ut8 assembly_origin(const char *image) {
 }
 
 // An IL2CPP body can back multiple methods. Keep conflicts until the end of the import.
-static void collect_origins(HtUU *origins, R2UnityMetadata *meta, const ut64 *ptrs, const Il2CppMethodDefinition *methods, size_t count, size_t type_count, const int *type2img, const Il2CppImageDefinition *images, size_t nimages) {
+typedef struct {
+	ut8 origin;
+	const char *module;
+	const char *object;
+} MethodOwner;
+
+static void owner_free(HtUPKv *kv) {
+	free (kv->value);
+}
+
+static void collect_origins(RCore *core, const Il2CppTypeDefinition *types, HtUP *origins, R2UnityMetadata *meta, const ut64 *ptrs, const Il2CppMethodDefinition *methods, size_t count, size_t type_count, const int *type2img, const Il2CppImageDefinition *images, size_t nimages) {
 	if (!origins || !ptrs || !methods || !type2img || !images || !nimages) {
 		return;
 	}
-	ut8 *tags = R_NEWS (ut8, nimages);
-	if (!tags) {
+	MethodOwner *assemblies = R_NEWS0 (MethodOwner, nimages);
+	MethodOwner *owners = R_NEWS0 (MethodOwner, type_count);
+	if (!assemblies || !owners || !types) {
+		free (assemblies);
+		free (owners);
 		return;
 	}
 	for (size_t i = 0; i < nimages; i++) {
-		tags[i] = assembly_origin (r2unity_string_at (meta, images[i].nameIndex));
+		const char *name = r2unity_string_at (meta, images[i].nameIndex);
+		assemblies[i].origin = assembly_origin (name);
+		assemblies[i].module = name? r_str_constpool_get (&core->anal->constpool, name): NULL;
+	}
+	for (size_t i = 0; i < type_count; i++) {
+		int ii = type2img[i];
+		if (ii >= 0 && (size_t)ii < nimages) {
+			owners[i] = assemblies[ii];
+#if R2_ABIVERSION >= 213
+			char *name = r2unity_type_fullname (meta, &types[i], i, 0);
+			if (name) {
+				owners[i].object = r_str_constpool_get (&core->anal->constpool, name);
+				free (name);
+			}
+#endif
+		}
 	}
 	for (size_t i = 0; i < count; i++) {
 		ut64 addr = ptrs[i];
 		if (addr <= 0x1000 || addr == UT64_MAX) {
 			continue;
 		}
-		int ii = r2unity_image_index_for_method (type2img, type_count, &methods[i]);
-		ut8 tag = ii >= 0 && (size_t)ii < nimages? tags[ii]: 0;
-		bool found;
-		ut64 previous = ht_uu_find (origins, addr, &found);
-		if (!found) {
-			ht_uu_insert (origins, addr, tag);
-		} else if (previous && previous != tag) {
-			ht_uu_update (origins, addr, 0);
+		const size_t type = methods[i].declaringType;
+		MethodOwner next = type < type_count? owners[type]: (MethodOwner){ 0 };
+		MethodOwner *owner = ht_up_find (origins, addr, NULL);
+		if (!owner) {
+			owner = R_NEW (MethodOwner);
+			*owner = next;
+			if (!ht_up_insert (origins, addr, owner)) {
+				free (owner);
+			}
+		} else {
+			if (owner->origin != next.origin) {
+				owner->origin = 0;
+			}
+			if (owner->module != next.module) {
+				owner->module = NULL;
+			}
+			if (!owner->module || owner->object != next.object) {
+				owner->object = NULL;
+			}
 		}
 	}
-	free (tags);
+	free (owners);
+	free (assemblies);
 }
 #endif
 
-static void finish_origins(RCore *core, HtUU *origins) {
+static void finish_origins(RCore *core, HtUP *origins) {
 #if R2_ABIVERSION >= 212
 	if (origins) {
 		RListIter *it;
 		RAnalFunction *fcn;
 		r_list_foreach (core->anal->fcns, it, fcn) {
-			if (!fcn->origin) {
-				fcn->origin = ht_uu_find (origins, fcn->addr, NULL);
+			MethodOwner *owner = ht_up_find (origins, fcn->addr, NULL);
+			if (!owner) {
+				continue;
 			}
+			if (!fcn->origin) {
+				fcn->origin = owner->origin;
+			}
+#if R2_ABIVERSION >= 213
+			if (!fcn->module && !fcn->object && owner->module) {
+				r_anal_function_set_owner (fcn, owner->module, owner->object);
+			}
+#endif
 		}
-		ht_uu_free (origins);
+		ht_up_free (origins);
 	}
 #else
 	(void)core;
@@ -1036,7 +1085,7 @@ static void emit_class_r2(RCore *core, ClassImport *ctx,
 	free (name);
 }
 
-static int cmd_classes(RCore *core, char mode, HtUU **origins) {
+static int cmd_classes(RCore *core, char mode, HtUP **origins) {
 #if R2_ABIVERSION < 212
 	(void)origins;
 #endif
@@ -1109,8 +1158,8 @@ static int cmd_classes(RCore *core, char mode, HtUU **origins) {
 					size_t n = 0;
 					Il2CppImageDefinition *images = r2unity_get_images (meta, &n);
 					int *map = r2unity_build_type_image_map (images, n, type_count);
-					*origins = ht_uu_new0 ();
-					collect_origins (*origins, meta, method_ptrs, methods, method_count, type_count, map, images, n);
+					*origins = ht_up_new (NULL, owner_free, NULL);
+					collect_origins (core, types, *origins, meta, method_ptrs, methods, method_count, type_count, map, images, n);
 					free (map);
 					free (images);
 				}
@@ -1159,7 +1208,7 @@ static int cmd_classes(RCore *core, char mode, HtUU **origins) {
 }
 
 /* ---------- r2unity-s (methods) ---------- */
-static int cmd_symbols(RCore *core, char mode, HtUU **origins) {
+static int cmd_symbols(RCore *core, char mode, HtUP **origins) {
 #if R2_ABIVERSION < 212
 	(void)origins;
 #endif
@@ -1213,8 +1262,8 @@ static int cmd_symbols(RCore *core, char mode, HtUU **origins) {
 	}
 #if R2_ABIVERSION >= 212
 	if (origins && has_ptrs) {
-		*origins = ht_uu_new0 ();
-		collect_origins (*origins, meta, method_ptrs, methods, method_count, type_count, type2img, images, img_count);
+		*origins = ht_up_new (NULL, owner_free, NULL);
+		collect_origins (core, types, *origins, meta, method_ptrs, methods, method_count, type_count, type2img, images, img_count);
 	}
 #endif
 	ut64 applied = 0, listed = 0;
@@ -1698,7 +1747,7 @@ static int cmd_interop(RCore *core, bool reverse, char mode) {
 }
 
 static bool cmd_analyze(RCore *core, unsigned level) {
-	HtUU *origins = NULL;
+	HtUP *origins = NULL;
 	bool ok = !cmd_classes (core, 'A', level == 1? &origins: NULL);
 	if (ok && level >= 2) {
 		ok = !cmd_symbols (core, 0, &origins) && !cmd_strings (core, '+') &&
@@ -1788,7 +1837,7 @@ static bool r2unity_call(RCorePluginSession *cps, const char *input) {
 	case 'i':
 		return cmd_info (core, mode == 'j') == 0;
 	case 's': {
-		HtUU *origins = NULL;
+		HtUP *origins = NULL;
 		bool ok = !cmd_symbols (core, mode, mode? NULL: &origins);
 		finish_origins (core, origins);
 		return ok;

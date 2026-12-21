@@ -134,6 +134,9 @@ def main():
                 first, second = run("s 0x11020;af;r2unity-A;afij;afio rt;r2unity-s;afij", 0x10000)
                 assert first[0].get("origin", "unk") == tag, (assembly, first)
                 assert second[0]["origin"] == "rt"
+                if "afim" in subprocess.check_output([r2, "-NNqc", "afi?", "malloc://16"], text=True):
+                    for row in (first[0], second[0]):
+                        assert row["module"] == assembly.decode() and row["object"] == "Demo", row
 
         # A direct import must preserve existing members and the current seek.
         setup = "s 0x1030;ic+ Demo..Existing int;"

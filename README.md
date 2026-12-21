@@ -135,6 +135,11 @@ import strings or interop separately with `r2unity-z+`, `r2unity-P+`, and
 references. `r2unity-AAAA` additionally runs `aaa` for deeper native analysis.
 These two levels take longer on large binaries.
 
+With ABI 213, inspect the declaring assembly with `afim` and the qualified
+type with `afic`. Shared addresses keep only the fields common to all
+declarations. Explicit ownership survives subsequent imports. Even a custom
+assembly with unknown origin can identify its methods.
+
 With radare2 ABI 212 or later, run `r2unity-A` or `r2unity-s` after
 defining functions to label their origins. `r2unity-AAAA` also labels
 functions discovered by analysis. Use `aflo app` to see standard game
