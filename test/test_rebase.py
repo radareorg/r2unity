@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 
-def metadata(aliases=False, callbacks=False):
+def metadata(aliases=False, callbacks=False, assembly=b"Demo.dll"):
     data = bytearray(264)
     struct.pack_into("<II", data, 0, 0xFAB11BAF, 31)
 
@@ -17,7 +17,7 @@ def metadata(aliases=False, callbacks=False):
         struct.pack_into("<II", data, 8 + index * 8, len(data), len(contents))
         data.extend(contents)
 
-    names = b"\0Demo.dll\0Demo\0Run\0Missing\0"
+    names = b"\0" + assembly + b"\0Demo\0Run\0Missing\0"
     result_type = 0x70000000 if aliases else -1
     if aliases:
         names += b"System\0Object\0Duplicate\0Value\0"
@@ -55,7 +55,7 @@ def metadata(aliases=False, callbacks=False):
     return data
 
 
-def library(image_base=0):
+def library(image_base=0, assembly=b"Demo.dll"):
     data = bytearray(0x3000)
     struct.pack_into("<16sHHIQQQIHHHHHH", data, 0, b"\x7fELF\2\1\1", 3, 183, 1,
                      image_base + 0x1020, 64, 0x2800, 0, 64, 56, 2, 64, 7, 1)
@@ -75,7 +75,7 @@ def library(image_base=0):
     struct.pack_into("<Q", data, 0x2048, 2)
     struct.pack_into("<Q", data, 0x2070, 1)
     struct.pack_into("<II", data, 0x2120, 0x06000001, 0)
-    data[0x2080:0x2089] = b"Demo.dll\0"
+    data[0x2080:0x2081 + len(assembly)] = assembly + b"\0"
     pointers = [(0x4008, 0x4100), (0x4018, 0x4020), (0x4020, 0x4040), (0x4040, 0x4080),
                 (0x4050, 0x4100), (0x4078, 0x4120), (0x4100, 0x1020)]
     relocs = []
@@ -125,6 +125,15 @@ def main():
         assert classes["has_ptrs"] and classes["code_gen_modules"] == 0x4020
         assert before == after, (before, after)
         assert len(bins) == 1, bins
+
+        if "afio" in subprocess.check_output([r2, "-NNqc", "afi?", "malloc://16"], text=True):
+            for assembly, tag in [(b"Assembly-CSharp.dll", "app"), (b"System.Core.dll", "sys"),
+                                  (b"Newtonsoft.Json.dll", "lib"), (b"Demo.dll", "unk")]:
+                (Path(directory) / "global-metadata.dat").write_bytes(metadata(assembly=assembly))
+                (Path(directory) / "libil2cpp.so").write_bytes(library(assembly=assembly))
+                first, second = run("s 0x11020;af;r2unity-A;afij;afio rt;r2unity-s;afij", 0x10000)
+                assert first[0].get("origin", "unk") == tag, (assembly, first)
+                assert second[0]["origin"] == "rt"
 
         # A direct import must preserve existing members and the current seek.
         setup = "s 0x1030;ic+ Demo..Existing int;"

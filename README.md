@@ -110,7 +110,7 @@ r2unity-S      emit managed-assembly SBOM text summary
 r2unity-Sj     emit managed-assembly CycloneDX JSON
 ```
 
-Use `r2unity-A` (equivalent to `.r2unity-c*`) to import classes and method
+Use `r2unity-A` to import classes and method
 flags. The script loads the native companion library automatically, so
 `s sym.unity.<class>.<method>` followed by `pd` shows the method's native code.
 Methods without a native implementation retain address zero and do not get
@@ -134,6 +134,15 @@ import strings or interop separately with `r2unity-z+`, `r2unity-P+`, and
 `r2unity-AAA` performs all of those imports and then runs `aar` to find native
 references. `r2unity-AAAA` additionally runs `aaa` for deeper native analysis.
 These two levels take longer on large binaries.
+
+With radare2 ABI 212 or later, run `r2unity-A` or `r2unity-s` after
+defining functions to label their origins. `r2unity-AAAA` also labels
+functions discovered by analysis. Use `aflo app` to see standard game
+assemblies and `afio` to inspect one function. Framework assemblies use
+`sys`, known dependencies use `lib`, and runtime wrappers use `rt`.
+A generic method pointer alone does not establish runtime ownership.
+Custom assemblies and conflicting managed origins stay `unk`. Imports
+preserve existing labels. Script and JSON listings do not apply labels.
 
 Set `r2unity.metadata` and `r2unity.library` manually when auto-detection is not
 enough. iOS detection checks both the app's `Data` directory and
